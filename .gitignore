@@ -2,3 +2,5 @@
 !docs/
 !LICENSE.md
 !README.md
+*.n64
+bizhawk/

@@ -79,26 +79,31 @@ class MK64Env(gym.vector.VectorEnv):
 
         # Set the attributes used to connect to BizHawk sockets
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_socket.bind((host, port))
-        self.server_socket.listen(num_envs)
-        self.server_socket.settimeout(300)  # Always use a timeout for accept()
+        try:
+            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.server_socket.bind((host, port))
+            self.server_socket.listen(num_envs)
+            self.server_socket.settimeout(300)  # Always use a timeout for accept()
 
-        print(f"Server listening on {host}:{port}...")
-        
-        if self.emulator_manager:
-            self.emulator_manager.launch()
-            
-        print(f"Waiting for {num_envs} BizHawk clients to connect.")
+            print(f"Server listening on {host}:{port}...")
 
-        # Wait for all num_envs clients to connect
-        for i in range(self.num_envs):
-            conn, addr = self.server_socket.accept()
-            conn.settimeout(300)  # 30-second timeout
-            self.clients.append(conn)
-            print(f"Client {i + 1}/{num_envs} connected from {addr}")
+            if self.emulator_manager:
+                self.emulator_manager.launch()
 
-        print("All clients connected! Starting training.")
+            print(f"Waiting for {num_envs} BizHawk clients to connect.")
+
+            # Wait for all num_envs clients to connect
+            for i in range(self.num_envs):
+                conn, addr = self.server_socket.accept()
+                self.clients.append(conn)
+                conn.settimeout(300)
+                print(f"Client {i + 1}/{num_envs} connected from {addr}")
+        except (Exception, KeyboardInterrupt):
+            # main cannot register cleanup until this constructor returns.
+            self.close()
+            raise
+
+        print("All clients connected! Environment ready.")
 
         # Storage for calculating rewards
         self.last_state_dicts = [{} for _ in range(num_envs)]
@@ -586,8 +591,9 @@ class MK64Env(gym.vector.VectorEnv):
         for client in self.clients:
             try:
                 client.sendall(b'C')
-                client.close()
             except Exception as e:
                 print(f"Error closing a client: {e}")
+            finally:
+                client.close()
         self.server_socket.close()
         print("Server shut down.")

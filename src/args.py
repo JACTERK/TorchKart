@@ -1,8 +1,9 @@
 import argparse
+import os
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="PPO Trainer for Mario Kart 64")
+    parser = argparse.ArgumentParser(description="PPO training and evaluation for Mario Kart 64")
 
     # Environment Args
     parser.add_argument("--num-envs", type=int, default=4,
@@ -47,8 +48,10 @@ def parse_args():
                         help="The maximum norm for the gradient clipping.")
 
     # Training Args
+    parser.add_argument("--seed", type=int, default=0,
+                        help="PyTorch and NumPy random seed (0 through 4294967295; default: 0).")
     parser.add_argument("--total-timesteps", type=int, default=5_000_000,
-                        help="Total timesteps of the experiments.")
+                        help="Total training timesteps (ignored during evaluation).")
     parser.add_argument("--torch-deterministic", type=bool, default=True,
                         help="if toggled, `torch.backends.cudnn.deterministic=True`")
     parser.add_argument("--cuda", type=bool, default=True,
@@ -64,9 +67,19 @@ def parse_args():
     parser.add_argument("--save-interval", type=int, default=10,
                         help="Save a model checkpoint every N updates.")
     parser.add_argument("--load-checkpoint", type=str, default=None,
-                        help="Path to a .pth checkpoint file to load and resume training.")
+                        help="Path to a .pth checkpoint to resume training or evaluate with --eval.")
+    parser.add_argument("--eval", action="store_true",
+                        help="Evaluate --load-checkpoint using the most likely actions until Ctrl+C, without training.")
 
     args = parser.parse_args()
-    args.batch_size = int(args.num_envs * args.num_steps)
-    args.minibatch_size = int(args.batch_size // args.num_minibatches)
+    if not 0 <= args.seed <= 2**32 - 1:
+        parser.error("--seed must be between 0 and 4294967295")
+    if args.eval:
+        if not args.load_checkpoint:
+            parser.error("--eval requires --load-checkpoint")
+        if not os.path.isfile(args.load_checkpoint):
+            parser.error(f"Checkpoint file not found: {args.load_checkpoint}")
+    else:
+        args.batch_size = int(args.num_envs * args.num_steps)
+        args.minibatch_size = int(args.batch_size // args.num_minibatches)
     return args

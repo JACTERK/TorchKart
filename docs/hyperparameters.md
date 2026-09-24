@@ -30,10 +30,13 @@ python main.py --num-envs=20 --total-timesteps=250000000 ...
 | `num-steps`       | `2048`  | How many frames to collect _per environment_ before updating the policy | Total batch size = `num-envs` * `num-steps`                                                             |
 | `num-minibatches` | `128`   | Splits the total batch size into smaller chunks for the GPU             | 8192 / 128 = 64 samples at a time to save memory                                                        |
 | `update-epochs`   | `10`    | How many times to re-use the collected batch for training               | The agent will look at the same frames 10 times to get as much learning out of them before discarding.  |
-| `total-timesteps` | `5M`    | Total duration of the experiment                                        | The loop will stop after 5M steps have been processed. For best results increase this to 100M+.         |
+| `total-timesteps` | `5M`    | Total duration of training                                              | Ignored during evaluation, which runs until Ctrl+C. For training, increase this to 100M+ as needed.    |
 | `frame-skip`      | `4`     | How many emulator frames to repeat each action                          | Reduces network traffic and speeds up training. Each step advances the emulator by `frame-skip` frames. |
 | `save-interval`   | `10`    | How often (in updates) to save a `.pth` model file to disk              | Checkpoints are saved to `runs/<experiment>/checkpoint_update_N.pth`                                    |
-| `load-checkpoint` | `None`  | Path to a `.pth` checkpoint file to resume training from                | Restores agent weights, optimizer state, update counter, and global step                                |
+| `load-checkpoint` | `None`  | Path to a `.pth` checkpoint for training or evaluation                  | Training restores weights, optimizer state, and counters; evaluation loads only agent weights.        |
+| `eval`           | `False` | Evaluate a checkpoint without training until Ctrl+C                    | Requires `--load-checkpoint`; chooses the most likely actions, logs episode metrics, and saves no checkpoints. |
+
+Evaluation ignores PPO and training settings. Match `--use-transformer` and `--seq-length` to the checkpoint. Evaluation metrics are stored separately in `runs/MK64_EVAL_<timestamp>`.
 
 
 ## Architecture
@@ -51,9 +54,12 @@ python main.py --num-envs=20 --total-timesteps=250000000 ...
 | `host`                | `127.0.0.1`             | The IP address the Python server binds to (localhost)                                                 |
 | `port`                | `54321`                 | The TCP port used for the socket connection                                                           |
 | `cuda`                | `True`                  | Whether to use NVIDIA GPU if True (`torch.device("cuda")`), or CPU if False                           |
-| `torch-deterministic` | `True`                  | Forces PyTorch to use deterministic algorithms (makes the result reproducible if using the same seed) |
+| `seed`                | `0`                     | PyTorch and NumPy seed, from `0` through `4294967295`, set before model initialization in training and evaluation. |
+| `torch-deterministic` | `True`                  | Enables cuDNN's deterministic algorithm setting; this does not guarantee full emulator reproducibility. |
 | `rom-path`            | `rom/marioKart.n64`     | Path to the Mario Kart 64 ROM file                                                                    |
 | `bizhawk-exe`         | `./bizhawk/EmuHawk.exe` | Path to the BizHawk EmuHawk executable                                                                |
 | `lua-script`          | `mk64_interface.lua`    | Path to the Lua interface script                                                                      |
 | `grid-cols`           | `5`                     | Number of columns for the emulator window grid layout                                                 |
 | `grid-fraction`       | `0.33`                  | Fraction of screen width to use for the emulator grid (0.0-1.0)                                       |
+
+The seed does not control Mario Kart's internal RNG. Loading a checkpoint does not restore its previous RNG state. In evaluation, actions are selected by their highest probability rather than sampled.

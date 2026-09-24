@@ -91,6 +91,28 @@ python main.py --num-envs=20 --load-checkpoint=runs/<experiment>/checkpoint_upda
 
 This restores agent weights, optimizer state, the update counter, and global step.
 
+### Setting the Random Seed
+
+Use `--seed` to set the PyTorch and NumPy random seed before the model is initialized:
+
+```bash
+python main.py --seed 42
+```
+
+The default is `0`; accepted values range from `0` through `4294967295`. The seed is recorded in TensorBoard's hyperparameters. It controls model initialization, policy sampling, and NumPy shuffling, but does not seed Mario Kart's internal RNG or restore the RNG state of a resumed checkpoint.
+
+### Evaluating a Checkpoint
+
+Add `--eval` to run a saved policy without training:
+
+```bash
+python main.py --eval --load-checkpoint runs/<experiment>/checkpoint_update_N.pth --num-envs 1 --seed 42
+```
+
+Evaluation chooses the most likely action for each control and continues across episode resets until you press **Ctrl+C**. It requires an existing checkpoint containing `agent_state_dict`; optimizer state and training counters are not required. No training updates or new checkpoints are produced, and `--total-timesteps` and other training settings are ignored.
+
+Match the checkpoint's architecture: for a Transformer checkpoint, also pass `--use-transformer` and the same `--seq-length` used during training. Environment and emulator flags work as usual. Episode metrics are printed and logged to a separate `runs/MK64_EVAL_<timestamp>` TensorBoard run.
+
 ## Imitation Learning Pipeline
 
 You can pre-train the policy on human demonstrations before running PPO:

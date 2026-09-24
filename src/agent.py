@@ -51,14 +51,17 @@ class ActorCriticMLP(nn.Module):
     def get_value(self, x):
         return self.critic_head(self.network(x))
 
-    def get_action_and_value(self, x, action=None):
+    def get_action_and_value(self, x, action=None, deterministic=False):
         hidden = self.network(x)
 
         multi_logits = [head(hidden) for head in self.actor_heads]
         multi_dists = [Categorical(logits=logits) for logits in multi_logits]
 
         if action is None:
-            action = torch.stack([d.sample() for d in multi_dists], dim=-1)
+            if deterministic:
+                action = torch.stack([logits.argmax(dim=-1) for logits in multi_logits], dim=-1)
+            else:
+                action = torch.stack([d.sample() for d in multi_dists], dim=-1)
 
         log_prob = torch.stack(
             [d.log_prob(action[:, i]) for i, d in enumerate(multi_dists)], dim=-1
@@ -165,14 +168,17 @@ class ActorCriticTransformer(nn.Module):
         hidden = self._encode(x)
         return self.critic_head(hidden)
 
-    def get_action_and_value(self, x, action=None):
+    def get_action_and_value(self, x, action=None, deterministic=False):
         hidden = self._encode(x)
 
         multi_logits = [head(hidden) for head in self.actor_heads]
         multi_dists = [Categorical(logits=logits) for logits in multi_logits]
 
         if action is None:
-            action = torch.stack([d.sample() for d in multi_dists], dim=-1)
+            if deterministic:
+                action = torch.stack([logits.argmax(dim=-1) for logits in multi_logits], dim=-1)
+            else:
+                action = torch.stack([d.sample() for d in multi_dists], dim=-1)
 
         log_prob = torch.stack(
             [d.log_prob(action[:, i]) for i, d in enumerate(multi_dists)], dim=-1

@@ -3,3 +3,5 @@ torch==2.11.0
 numpy==2.4.4
 matplotlib==3.10.8
 tqdm==4.67.3
+psycopg[binary]==3.3.2
+python-dotenv==1.2.1

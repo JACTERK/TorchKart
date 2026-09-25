@@ -5,3 +5,10 @@
 !CHANGELOG.md
 *.n64
 bizhawk/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+runs/
+*.dump

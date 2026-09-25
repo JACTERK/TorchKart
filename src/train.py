@@ -1,6 +1,7 @@
 import time
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ from src.args import parse_args
 from src.environment import MK64Env
 from src.agent import ActorCriticMLP, ActorCriticTransformer
 from src.emulator_manager import EmulatorManager
+from src.database import NullRunLogger, create_run_logger
 
 
 def main():
@@ -27,6 +29,9 @@ def main():
     if args.torch_deterministic:
         torch.backends.cudnn.deterministic = True
 
+    run_id = uuid4()
+    logger = NullRunLogger(run_id)
+    status = "failed"
     try:
         # Read the checkpoint before launching emulators. Evaluation never falls
         # back to randomly initialized weights if a checkpoint cannot be loaded.
@@ -43,9 +48,12 @@ def main():
         # Close all acquired resources, including when setup or inference fails.
         with ExitStack() as cleanup:
             run_prefix = "MK64_EVAL" if args.eval else "MK64_PPO"
-            run_dir = f"runs/{run_prefix}_{int(time.time())}"
+            run_dir = f"runs/{run_prefix}_{int(time.time())}_{str(run_id)[:8]}"
+            logger = create_run_logger(args, device, run_dir, checkpoint, run_id)
+            print(f"Run ID: {run_id}")
             writer = SummaryWriter(run_dir)
             cleanup.callback(writer.close)
+            writer.add_text("run_id", str(run_id))
             writer.add_text(
                 "hyperparameters",
                 "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
@@ -72,6 +80,7 @@ def main():
                 emulator_manager=emulator_manager,
             )
             cleanup.callback(envs.close)
+            cleanup.enter_context(_race_logging(envs, writer, logger))
 
             if args.use_transformer:
                 agent = ActorCriticTransformer(envs, seq_length=args.seq_length).to(device)
@@ -90,16 +99,42 @@ def main():
                     ) from e
 
             if args.eval:
-                _evaluate(envs, agent, device, writer)
+                _evaluate(envs, agent, device, writer, logger)
             else:
-                _train(args, envs, agent, device, writer, run_dir, checkpoint)
+                _train(args, envs, agent, device, writer, run_dir, checkpoint, logger)
+        status = "completed"
     except KeyboardInterrupt:
+        status = "interrupted"
         print(f"\n{mode} interrupted.")
     except Exception as e:
         print(f"\n{mode} failed: {e}")
         raise
     finally:
+        logger.finish(status)
         print(f"{mode} finished.")
+
+
+def _record_races(envs, writer, logger):
+    records = envs.drain_race_records()
+    logger.record_races(records)
+    for record in records:
+        _log_episode(writer, record["episode"], record["environment_index"], logger.global_step)
+
+
+@contextmanager
+def _race_logging(envs, writer, logger):
+    outcome = "run_end"
+    try:
+        yield
+    except KeyboardInterrupt:
+        outcome = "interrupted"
+        raise
+    except BaseException:
+        outcome = "error"
+        raise
+    finally:
+        envs.finish_active_attempts(outcome)
+        _record_races(envs, writer, logger)
 
 
 def _log_episode(writer, ep_info, env_index, global_step):
@@ -112,12 +147,15 @@ def _log_episode(writer, ep_info, env_index, global_step):
 
     writer.add_scalar("charts/episodic_return", ep_reward, global_step)
     writer.add_scalar("charts/episodic_length", ep_len, global_step)
-    writer.add_scalar("charts/final_lap", ep_final_lap, global_step)
+    if ep_final_lap is not None:
+        writer.add_scalar("charts/final_lap", ep_final_lap, global_step)
 
     # Game performance metrics
-    writer.add_scalar("charts/avg_speed", ep_info.get("avg_speed", 0), global_step)
+    if ep_info.get("avg_speed") is not None:
+        writer.add_scalar("charts/avg_speed", ep_info["avg_speed"], global_step)
     writer.add_scalar("charts/wall_hits_per_episode", ep_info.get("wall_hits", 0), global_step)
-    writer.add_scalar("charts/avg_progress_per_step", ep_info.get("avg_progress_per_step", 0), global_step)
+    if ep_info.get("avg_progress_per_step") is not None:
+        writer.add_scalar("charts/avg_progress_per_step", ep_info["avg_progress_per_step"], global_step)
     writer.add_scalar("charts/stuck_termination", float(ep_info.get("stuck_termination", False)), global_step)
 
     # Strategic behavior metrics
@@ -132,7 +170,7 @@ def _log_episode(writer, ep_info, env_index, global_step):
 
 
 @torch.inference_mode()
-def _evaluate(envs, agent, device, writer):
+def _evaluate(envs, agent, device, writer, logger):
     agent.eval()
     next_obs, _ = envs.reset()
     global_step = 0
@@ -141,17 +179,14 @@ def _evaluate(envs, agent, device, writer):
     while True:
         observations = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
         action, _, _, _, _ = agent.get_action_and_value(observations, deterministic=True)
-        next_obs, _, _, _, info = envs.step(action.cpu().numpy())
         global_step += envs.num_envs
+        logger.progress(global_step)
+        next_obs, _, _, _, _ = envs.step(action.cpu().numpy())
 
-        # MK64Env automatically resets completed episodes. Log every result,
-        # including multiple environments finishing on the same step.
-        for i, item in enumerate(info):
-            if item.get("final_info") is not None:
-                _log_episode(writer, item["final_info"]["episode"], i, global_step)
+        _record_races(envs, writer, logger)
 
 
-def _train(args, envs, agent, device, writer, run_dir, checkpoint):
+def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
     # --- Setup Storage ---
@@ -170,13 +205,16 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint):
     global_step = 0
     start_update = 1
 
-    start_time = time.time()
+    start_time = time.monotonic()
 
     if checkpoint is not None:
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         start_update = checkpoint['update'] + 1
         global_step = checkpoint['global_step']
         print(f"Resuming from update {start_update} (global_step {global_step})")
+
+    initial_global_step = global_step
+    logger.progress(global_step, start_update - 1)
 
     # Get initial observation
     # Note: `envs.reset()` returns a tuple (obs, info)
@@ -216,7 +254,9 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint):
 
             # Send action to the environment
             # `step` returns: next_obs, reward, terminated, truncated, info
+            logger.progress(global_step, update)
             next_obs, reward, terminated, truncated, info = envs.step(action.cpu().numpy())
+            _record_races(envs, writer, logger)
 
             # Handle `done`
             done = np.logical_or(terminated, truncated)
@@ -224,14 +264,6 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint):
             rewards[step] = torch.tensor(reward).to(device).view(-1)
             next_obs = torch.Tensor(next_obs).to(device)
             next_done = torch.Tensor(done).to(device)
-
-            # Check for final episode info (logged on `terminated` or `truncated`)
-            for i, item in enumerate(info):
-                if "final_info" in item and item["final_info"] is not None:
-                    ep_info = item["final_info"]["episode"]
-                    _log_episode(writer, ep_info, i, global_step)
-
-                    break  # Only log one per step to avoid spam
 
         # --- Calculate Advantages (GAE) ---
         with torch.no_grad():
@@ -319,7 +351,8 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint):
                 optimizer.step()
 
         # --- Log Metrics ---
-        sps = int(global_step / (time.time() - start_time))
+        elapsed = max(time.monotonic() - start_time, 1e-9)
+        sps = int((global_step - initial_global_step) / elapsed)
         print(f"  SPS: {sps}")
 
         # Existing metrics
@@ -348,6 +381,7 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint):
         for h, name in enumerate(head_names):
             writer.add_scalar(f"entropy/{name}", last_head_entropies[h].item(), global_step)
 
+        checkpoint_path = None
         if update % args.save_interval == 0:
             checkpoint_path = f"{run_dir}/checkpoint_update_{update}.pth"
             # Ensure the directory exists (SummaryWriter usually makes it, but good to be safe)
@@ -358,5 +392,17 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint):
                 'global_step': global_step,
                 'agent_state_dict': agent.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
+                'run_id': str(logger.run_id),
             }, checkpoint_path)
             print(f"Checkpoint saved to {checkpoint_path}")
+
+        logger.record_update({
+            "elapsed_seconds": elapsed, "steps_per_second": sps,
+            "learning_rate": optimizer.param_groups[0]["lr"],
+            "policy_loss": pg_loss.item(), "value_loss": v_loss.item(),
+            "entropy": entropy_loss.item(), "approx_kl": approx_kl.item(),
+            "clip_fraction": clipfracs.item(), "grad_norm": float(grad_norm),
+            "explained_variance": float(explained_var),
+            "head_entropies": {name: last_head_entropies[h].item() for h, name in enumerate(head_names)},
+            "checkpoint_path": checkpoint_path,
+        })

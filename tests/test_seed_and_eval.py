@@ -13,6 +13,8 @@ import sys
 import tempfile
 import types
 import unittest
+from datetime import datetime, timezone
+from uuid import uuid4
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest.mock import Mock, call, patch
 
@@ -21,6 +23,7 @@ import torch
 
 from src.agent import ActorCriticMLP, ActorCriticTransformer
 from src.args import parse_args
+from src.database import NullRunLogger
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +61,12 @@ class FakeEnv:
         self.failure = KeyboardInterrupt()
         self.actions = []
         self.close = Mock()
+        self.records = []
+        self.finish_active_attempts = Mock()
+
+    def drain_race_records(self):
+        records, self.records = self.records, []
+        return records
 
     def reset(self):
         return np.zeros((self.num_envs, *self._single_observation_space.shape), dtype=np.float32), {}
@@ -70,7 +79,15 @@ class FakeEnv:
         observations += len(self.actions) / 10
         info = [{"final_info": {"episode": {
             "r": float(i + 1), "l": 4, "final_lap": 3, "race_time": 1.5,
+            "wall_hits": 0, "drift_boosts": 0, "mushrooms_used": 0, "mushrooms_wasted": 0,
         }}} for i in range(self.num_envs)]
+        for i, item in enumerate(info):
+            self.records.append({
+                "id": uuid4(), "environment_index": i, "attempt_number": len(self.actions),
+                "outcome": "completed", "started_at": datetime.now(timezone.utc),
+                "ended_at": datetime.now(timezone.utc), "wall_duration_seconds": 0.1,
+                "episode": item["final_info"]["episode"],
+            })
         return (
             observations, np.arange(self.num_envs, dtype=np.float32) + 1,
             np.ones(self.num_envs, dtype=bool), np.zeros(self.num_envs, dtype=bool), info,
@@ -179,6 +196,12 @@ class RuntimeTests(unittest.TestCase):
         self.initial_states = []
         self.numpy_samples = []
         self.policy_modes = []
+        # Unit tests never read a developer's .env or connect to their database.
+        self.logger = NullRunLogger()
+        self.logger.record_races = Mock()
+        self.logger.record_update = Mock()
+        self.logger.finish = Mock()
+        self.stack.enter_context(patch.object(train, "create_run_logger", return_value=self.logger))
         self.output = io.StringIO()
         self.stack.enter_context(redirect_stdout(self.output))
         self.stack.enter_context(patch.object(train.torch.cuda, "is_available", return_value=False))
@@ -258,6 +281,9 @@ class RuntimeTests(unittest.TestCase):
                         self.assertIn(call("charts/episodic_return", reward, step), self.writer.add_scalar.call_args_list)
                 self.assertIn(call("charts/completed_race_time", 1.5, 2), self.writer.add_scalar.call_args_list)
                 self.assertFalse(any(entry.args[0].startswith("losses/") for entry in self.writer.add_scalar.call_args_list))
+                self.logger.record_update.assert_not_called()
+                self.assertEqual(self.logger.finish.call_args, call("interrupted"))
+                self.env.finish_active_attempts.assert_called_once_with("interrupted")
                 self.assert_cleaned_up()
                 self.writer.reset_mock()
                 self.manager.reset_mock()
@@ -292,6 +318,8 @@ class RuntimeTests(unittest.TestCase):
             self.run_main("--eval", "--load-checkpoint", path)
         self.assert_cleaned_up()
         self.assertIn("Evaluation failed: lost connection", self.output.getvalue())
+        self.logger.finish.assert_called_once_with("failed")
+        self.env.finish_active_attempts.assert_called_once_with("error")
 
     def test_setup_failure_cleans_up_acquired_resources(self):
         self.env_factory.side_effect = RuntimeError("could not connect")
@@ -314,6 +342,12 @@ class RuntimeTests(unittest.TestCase):
         first_checkpoint = copy.deepcopy(self.save.call_args.args[0])
         self.assertEqual(first_checkpoint["update"], 1)
         self.assertEqual(first_checkpoint["global_step"], 4)
+        self.assertEqual(first_checkpoint["run_id"], str(self.logger.run_id))
+        recorded = [race for entry in self.logger.record_races.call_args_list for race in entry.args[0]]
+        self.assertEqual(len(recorded), 4)
+        self.assertEqual({race["environment_index"] for race in recorded}, {0, 1})
+        self.logger.record_update.assert_called_once()
+        self.logger.finish.assert_called_once_with("completed")
         self.assertTrue(first_checkpoint["optimizer_state_dict"]["state"])
         self.assert_cleaned_up()
 
@@ -322,7 +356,12 @@ class RuntimeTests(unittest.TestCase):
         self.writer.reset_mock()
         self.manager.reset_mock()
         path = self.checkpoint(first_checkpoint)
-        self.run_main("--load-checkpoint", path, "--total-timesteps", "8")
+        # A resumed run executes four new steps in two seconds, not eight.
+        with patch.object(train, "time", types.SimpleNamespace(
+            time=lambda: 100, monotonic=Mock(side_effect=[100, 102]),
+        )):
+            self.run_main("--load-checkpoint", path, "--total-timesteps", "8")
+        self.assertEqual(self.logger.record_update.call_args.args[0]["steps_per_second"], 2)
         self.assertEqual(len(self.env.actions), 2)
         resumed = self.save.call_args.args[0]
         self.assertEqual(resumed["update"], 2)

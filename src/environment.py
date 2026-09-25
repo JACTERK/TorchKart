@@ -1,5 +1,8 @@
 import socket
 import struct
+import time
+from datetime import datetime, timezone
+from uuid import uuid4
 from typing import Tuple, Dict, Any, Optional
 
 import gymnasium as gym
@@ -127,6 +130,58 @@ class MK64Env(gym.vector.VectorEnv):
         self.episode_mushrooms_used = np.zeros(num_envs, dtype=np.int32)
         self.episode_mushrooms_wasted = np.zeros(num_envs, dtype=np.int32)
 
+        # An attempt starts with its first action, not an idle reset. Terminal
+        # snapshots survive resets and exceptions until the runner drains them.
+        self.attempt_numbers = np.zeros(num_envs, dtype=np.int64)
+        self.active_attempts = [None for _ in range(num_envs)]
+        self.pending_race_records = []
+
+    def _begin_attempt(self, index):
+        if self.active_attempts[index] is None:
+            self.attempt_numbers[index] += 1
+            self.active_attempts[index] = {
+                "id": uuid4(), "environment_index": index,
+                "attempt_number": int(self.attempt_numbers[index]),
+                "started_at": datetime.now(timezone.utc), "monotonic_start": time.monotonic(),
+            }
+
+    def _finish_attempt(self, index, outcome):
+        active = self.active_attempts[index]
+        if active is None:
+            return None
+        state = self.last_state_dicts[index]
+        length = int(self.episode_lengths[index])
+        episode = {
+            "r": float(self.episode_rewards[index]), "l": length,
+            "final_lap": state.get("lap"),
+            "avg_speed": float(self.episode_speed_sum[index]) / length if length else None,
+            "wall_hits": int(self.episode_wall_hits[index]),
+            # Preserve the existing raw path-delta metric; this is not lap-unwrapped distance.
+            "avg_progress_per_step": (state.get("progress", 0) - float(self.episode_progress_start[index])) / length if length else None,
+            "stuck_termination": outcome == "stuck",
+            "drift_boosts": int(self.episode_drift_boosts[index]),
+            "mushrooms_used": int(self.episode_mushrooms_used[index]),
+            "mushrooms_wasted": int(self.episode_mushrooms_wasted[index]),
+        }
+        if outcome == "completed":
+            episode["race_time"] = length * self.frame_skip / 60.0
+        record = {key: value for key, value in active.items() if key != "monotonic_start"}
+        record.update(outcome=outcome, ended_at=datetime.now(timezone.utc),
+                      wall_duration_seconds=max(0.0, time.monotonic() - active["monotonic_start"]),
+                      episode=episode)
+        self.pending_race_records.append(record)
+        self.active_attempts[index] = None
+        return record
+
+    def finish_active_attempts(self, outcome):
+        for index in range(self.num_envs):
+            self._finish_attempt(index, outcome)
+
+    def drain_race_records(self):
+        records = self.pending_race_records
+        self.pending_race_records = []
+        return records
+
 
     # Getter for getting stacked observations
     def _get_stacked_obs(self):
@@ -139,6 +194,7 @@ class MK64Env(gym.vector.VectorEnv):
         waits for them to reconnect, and resets all their states.
         """
         print(f"\n--- Crash detected! Rebooting ALL emulator instances ---")
+        self.finish_active_attempts("recovery_reset")
         
         # 1. Ensure all old sockets are closed
         for i in range(self.num_envs):
@@ -167,7 +223,7 @@ class MK64Env(gym.vector.VectorEnv):
 
         # 4. Reset all environment states
         for i in range(self.num_envs):
-            self.reset_at(i)
+            self.reset_at(i, recover=False)
 
     def _parse_and_preprocess(self, state_bytes: bytes, env_index: int, old_wall_values: Tuple[int, int] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
@@ -368,11 +424,12 @@ class MK64Env(gym.vector.VectorEnv):
 
         return float(reward), terminated, is_finished_race
 
-    def reset_at(self, index: int) -> Tuple[np.ndarray, Dict]:
+    def reset_at(self, index: int, *, recover=True) -> Tuple[np.ndarray, Dict]:
         """
         Resets a single environment at the given index.
         This can happen if the agent gets stuck, or if the race is finished.
         """
+        self._finish_attempt(index, "recovery_reset")
         try:
             # Send 'R' (Reset) command
             self.clients[index].sendall(b'R')
@@ -409,25 +466,22 @@ class MK64Env(gym.vector.VectorEnv):
             return stacked_obs, {}
 
         except (socket.timeout, ConnectionAbortedError, ConnectionResetError, BrokenPipeError, ConnectionError) as e:
-            if self.emulator_manager:
+            if self.emulator_manager and recover:
                 print(f"Error resetting client {index}: {e}. Initiating automatic FULL recovery...")
                 self._reconnect_all()
                 return self.obs_stacks[index].flatten(), {}
             else:
                 print(f"Error resetting client {index}: {e}. Stopping.")
-                self.close()
-                raise e
+                raise
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[Dict] = None) -> Tuple[np.ndarray, Dict]:
         """
         Resets all environments.
         """
-        obs_list = []
         for i in range(self.num_envs):
-            obs, _ = self.reset_at(i)
-            obs_list.append(obs)
+            self.reset_at(i)
 
-        return np.stack(obs_list), {}
+        return self._get_stacked_obs().copy(), {}
 
     def step(self, s_actions: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict]:
         """
@@ -440,9 +494,11 @@ class MK64Env(gym.vector.VectorEnv):
         info_list = []
 
         clients_to_reconnect = set()
+        clients_to_reset = []
 
         # Send action command to all clients
         for i in range(self.num_envs):
+            self._begin_attempt(i)
             try:
                 # Send 'S' (Step) command + 1-byte frame_skip + 4-byte multi-action
                 action_bytes = bytes(s_actions[i].astype(np.uint8).tolist())
@@ -461,7 +517,8 @@ class MK64Env(gym.vector.VectorEnv):
                 rew_list.append(0.0)
                 term_list.append(True)  # Force end of episode for crashing env
                 trunc_list.append(False)
-                info_list.append({"final_info": {"episode": {"r": 0, "l": 0, "final_lap": -99, "avg_speed": 0, "wall_hits": 0, "avg_progress_per_step": 0, "stuck_termination": False}}})
+                record = self._finish_attempt(i, "emulator_error")
+                info_list.append({"final_info": {"episode": record["episode"]}})
                 continue
 
             try:
@@ -476,7 +533,8 @@ class MK64Env(gym.vector.VectorEnv):
                 rew_list.append(0.0)
                 term_list.append(True)  # Force end of episode for crashing env
                 trunc_list.append(False)
-                info_list.append({"final_info": {"episode": {"r": 0, "l": 0, "final_lap": -99, "avg_speed": 0, "wall_hits": 0, "avg_progress_per_step": 0, "stuck_termination": False}}})
+                record = self._finish_attempt(i, "emulator_error")
+                info_list.append({"final_info": {"episode": record["episode"]}})
                 continue
 
             # Process state and calculate reward
@@ -511,8 +569,8 @@ class MK64Env(gym.vector.VectorEnv):
                 else:
                     self.stuck_counter[i] = 0  # Reset counter, we're moving
 
-            # Check if stuck for too long (600 steps = 10 seconds at 60fps) @TODO Make this lower
-            if self.stuck_counter[i] > 60:
+            # End after 61 non-progress steps; simulated duration depends on frame_skip.
+            if self.stuck_counter[i] > 60 and not is_finished_race:
                 terminated = True  # End the episode
                 reward -= 20.0  # Apply a large penalty for being stuck
                 self.stuck_counter[i] = 0  # Reset counter for next episode
@@ -529,29 +587,10 @@ class MK64Env(gym.vector.VectorEnv):
             # Handle "done" state (terminated or truncated)
             info = {}
             if terminated or truncated:
-                ep_len = self.episode_lengths[i]
-
-                info["final_info"] = {
-                    "episode": {
-                        "r": self.episode_rewards[i],
-                        "l": ep_len,
-                        "final_lap": new_state.get("lap", -99),
-                        "avg_speed": self.episode_speed_sum[i] / max(ep_len, 1),
-                        "wall_hits": int(self.episode_wall_hits[i]),
-                        "avg_progress_per_step": (new_state.get("progress", 0) - self.episode_progress_start[i]) / max(ep_len, 1),
-                        "stuck_termination": not is_finished_race and terminated,
-                        "drift_boosts": int(self.episode_drift_boosts[i]),
-                        "mushrooms_used": int(self.episode_mushrooms_used[i]),
-                        "mushrooms_wasted": int(self.episode_mushrooms_wasted[i]),
-                    }
-                }
-                if is_finished_race:
-                    # Account for frame_skip: each step = frame_skip game frames
-                    race_time_seconds = (ep_len * self.frame_skip) / 60.0
-                    info["final_info"]["episode"]["race_time"] = race_time_seconds
-
-                # Auto-reset this environment
-                stacked_obs, _ = self.reset_at(i)
+                record = self._finish_attempt(i, "completed" if is_finished_race else "stuck")
+                info["final_info"] = {"episode": record["episode"]}
+                # Read every client's response before any reset can trigger recovery.
+                clients_to_reset.append(i)
 
             # Append results
             obs_list.append(stacked_obs)
@@ -560,8 +599,21 @@ class MK64Env(gym.vector.VectorEnv):
             trunc_list.append(truncated)
             info_list.append(info)
 
-        # Handle reconnects (now doing a FULL system restart)
+        # A reset can also fail. Defer full recovery until all terminal snapshots
+        # are captured, so an earlier reset never erases a later client's finish.
+        if not clients_to_reconnect:
+            for i in clients_to_reset:
+                try:
+                    obs_list[i], _ = self.reset_at(i, recover=False)
+                except (OSError, ConnectionError):
+                    clients_to_reconnect.add(i)
+                    break
+
         if len(clients_to_reconnect) > 0:
+            for i in range(self.num_envs):
+                record = self._finish_attempt(i, "recovery_reset")
+                if record is not None:
+                    info_list[i] = {"final_info": {"episode": record["episode"]}}
             if self.emulator_manager:
                 self._reconnect_all()
                 # Overwrite ALL observations in obs_list with the newly restarted fresh states
@@ -571,7 +623,6 @@ class MK64Env(gym.vector.VectorEnv):
                     term_list[i] = True
             else:
                 print(f"Error with a client and no EmulatorManager. Stopping.")
-                self.close()
                 raise ConnectionError("A client crashed.")
 
         # Convert lists to stacked numpy arrays

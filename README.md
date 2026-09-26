@@ -58,7 +58,16 @@ Circuit).
 When the race begins, go to `File`, `Save State`, and `Save Named State...`. Save the state to the project root folder
 as `mk64_start.state`. This will be the state that is loaded when the environment tells the client to reset.
 
-Open `mk64_interface.lua` and change `SAVESTATE_PATH` to the absolute path of your save state file.
+Create or edit `.env` in the project root (beside `mk64_interface.lua`) and set the
+absolute Windows path of your save state file:
+
+```dotenv
+SAVESTATE_PATH="C:/path/to/TorchKart/mk64_start.state"
+```
+
+Use forward slashes as shown. The Lua script reads this file when it starts;
+restart the script after changing the path. An existing `SAVESTATE_PATH` process
+environment variable takes precedence. `.env` is ignored by Git.
 
 ### (Optional) Set Up TensorBoard
 
@@ -119,7 +128,9 @@ Database logging is optional and configured through `.env` in the project root.
 PostgreSQL runs in Docker Compose; training and the Windows BizHawk emulators stay
 on the host. Install the Python dependencies with `pip install -r requirements.txt`.
 
-1. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell).
+1. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell) if
+   `.env` does not exist. Otherwise, add the database settings from the template
+   to your existing `.env`, keeping your `SAVESTATE_PATH`.
 2. Set `POSTGRES_PASSWORD` to your local database password. The template enables
    logging with `TORCHKART_DB_ENABLED=true`; set it to `false` to disable logging.
 3. Run `docker compose up -d --wait` from the project root.
@@ -270,9 +281,18 @@ stored by this logger.
 
 You can pre-train the policy on human demonstrations before running PPO:
 
+Use Windows Python and complete the ROM, BizHawk, controller, and `SAVESTATE_PATH`
+setup above. Start the recorder in one terminal, then launch **one** emulator in
+a second terminal. The recorder waits for the Lua client and loads the configured
+savestate before recording; it does not launch BizHawk itself. Keep emulation at
+normal speed for human play.
+
 ```bash
-# 1. Record a demo (drive the kart yourself)
+# 1. First terminal: wait for a demo client
 python -m src.record_demo --output demos/my_demo.npz
+
+# Second terminal: launch one client, then drive the kart yourself
+python launch_emulators.py --num-envs=1 --rom-path=rom/marioKart.n64
 
 # 2. Pre-train with behavioral cloning (use --use-transformer if fine-tuning a Transformer)
 python -m src.pretrain --demo-files demos/my_demo.npz \
@@ -280,10 +300,29 @@ python -m src.pretrain --demo-files demos/my_demo.npz \
     --seq-length=8            # match your training config
 
 # 3. Fine-tune with PPO
-python main.py --load-checkpoint demos/bc_pretrained.pth
+python main.py --load-checkpoint demos/bc_pretrained.pth --frame-skip=1
 ```
 
-The sequence length and architecture used for pre-training must match those you choose for the PPO training run. Use `--use-transformer` and the same `--seq-length` in `src.pretrain` when pre-training for the Transformer policy. 
+Finish three laps or press Ctrl+C in the recorder terminal to save. Completed
+samples are also saved if the connection fails. Each `.npz` contains `observations`
+with shape `(N, 14)` and `actions` with shape `(N, 4)`. Each action is paired with
+the observation **before** that action; the features use the same preprocessing
+as PPO. Record new demos if yours were made with the earlier post-action recorder.
+
+Demos sample every emulated frame, so use `--frame-skip=1` when fine-tuning to
+preserve that timing. Pretraining pads each race's initial history with its first
+observation, as PPO does on reset, and keeps histories within individual files.
+At least two recorded samples are needed for the training/validation split.
+
+The MLP uses `--seq-length=8`. For the Transformer, pass `--use-transformer` and
+the same explicit `--seq-length` to both pretraining and PPO (their defaults
+differ).
+
+Run `python -m unittest discover -s tests -v` for the automated pipeline checks.
+These exercise fragmented TCP recording and CPU pretraining/checkpoint loading
+for both architectures. If `lua` or `luajit` is installed, they also execute the
+Lua interface with simulated BizHawk APIs. Live controller play still requires
+BizHawk on Windows.
 
 ## Architecture Options
 

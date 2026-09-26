@@ -1,13 +1,40 @@
--- bizhawk/mk64_interface.lua
+-- mk64_interface.lua
 
 -- Load socket library
 package.cpath = package.cpath .. ";?.dll"
 local socket = require("socket")
 
+-- Read .env beside this script, even when BizHawk uses another working directory.
+local SCRIPT_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*[/\\])") or "./"
+local ENV_PATH = SCRIPT_DIR .. ".env"
+
+local function read_env(name)
+    local file = io.open(ENV_PATH, "r")
+    if not file then
+        return nil
+    end
+
+    for line in file:lines() do
+        local value = line:match("^%s*" .. name .. "%s*=%s*(.-)%s*$")
+        if value then
+            file:close()
+            -- Preserve spaces and backslashes in quoted Windows paths.
+            return value:match('^"(.*)"$')
+                or value:match("^'(.*)'$")
+                or (value:gsub("%s+#.*$", ""):match("^(.-)%s*$"))
+        end
+    end
+
+    file:close()
+    return nil
+end
+
 -- --- Configuration ---
 local HOST = "127.0.0.1"
 local PORT = 54321
-local SAVESTATE_PATH = "C:/Users/jacobterkuc/Desktop/TorchKart/mk64_start.state"
+local SAVESTATE_PATH = os.getenv("SAVESTATE_PATH") or read_env("SAVESTATE_PATH")
+assert(SAVESTATE_PATH and SAVESTATE_PATH:match("%S"),
+    "Set SAVESTATE_PATH to the absolute savestate path in " .. ENV_PATH)
 local MEMORY_DOMAIN = "RDRAM"
 
 -- {address (hex), num_bytes}
@@ -143,6 +170,8 @@ while true do
 
     if command_char == "R" then
         -- Reset command
+        joypad.set({}, 1)
+        joypad.setanalog({["X Axis"] = "", ["Y Axis"] = ""}, 1)
         savestate.load(SAVESTATE_PATH)
         console.log("Loaded state: " .. SAVESTATE_PATH)
 
@@ -181,7 +210,6 @@ while true do
 
         -- Read what the human pressed
         local input = joypad.get(1)
-        local analog = joypad.getanalog(1)
 
         -- Map human input back to multi-discrete action encoding
         local throttle = 0  -- nothing
@@ -189,7 +217,8 @@ while true do
         if input.B then throttle = 2 end  -- brake
 
         -- Map analog X to nearest steering index
-        local x_axis = analog["X Axis"] or 0
+        -- joypad.get includes analog axes; BizHawk has no getanalog API.
+        local x_axis = input["X Axis"] or 0
         local steering = 2  -- center
         if x_axis < -60 then steering = 0       -- hard left
         elseif x_axis < -20 then steering = 1   -- slight left

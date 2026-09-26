@@ -33,23 +33,42 @@ def parse_pretrain_args():
     parser.add_argument("--val-split", type=float, default=0.2,
                         help="Fraction of data to use for validation")
     parser.add_argument("--seq-length", type=int, default=8,
-                        help="Sequence length for frame stacking (8 for MLP, 64 for transformer)")
+                        help="Observation context length (must be 8 for MLP)")
     parser.add_argument("--use-transformer", action="store_true", default=False,
                         help="Pre-train a transformer model instead of MLP")
     parser.add_argument("--cuda", action="store_true", default=True)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.epochs < 1 or args.batch_size < 1 or args.seq_length < 1:
+        parser.error("--epochs, --batch-size and --seq-length must be positive")
+    if not 0 < args.val_split < 1:
+        parser.error("--val-split must be between 0 and 1 (exclusive)")
+    if not args.use_transformer and args.seq_length != 8:
+        parser.error("MLP training uses 8 observations; use --seq-length=8")
+    return args
 
 
-def load_demos(file_paths):
-    """Load and concatenate demo files."""
+def load_demos(file_paths, seq_length=None):
+    """Load demos, optionally stacking each race before concatenation."""
     all_obs = []
     all_actions = []
 
     for path in file_paths:
-        data = np.load(path)
-        all_obs.append(data["observations"])
-        all_actions.append(data["actions"])
-        print(f"  Loaded {path}: {data['observations'].shape[0]} frames")
+        with np.load(path, allow_pickle=False) as data:
+            obs, actions = data["observations"], data["actions"]
+        if obs.ndim != 2 or obs.shape[1] != MK64Env.NUM_OBS_FEATURES or len(obs) == 0:
+            raise ValueError(f"{path}: observations must have shape (N, 14) with N > 0")
+        if actions.shape != (len(obs), MK64Env.NUM_ACTION_BYTES):
+            raise ValueError(f"{path}: actions must have shape ({len(obs)}, 4)")
+        if not np.isfinite(obs).all():
+            raise ValueError(f"{path}: observations must be finite")
+        if (not np.issubdtype(actions.dtype, np.integer) or np.any(actions < 0)
+                or np.any(actions >= MK64Env.ACTION_DIMS)):
+            raise ValueError(f"{path}: actions must be integer indices within {MK64Env.ACTION_DIMS}")
+        print(f"  Loaded {path}: {len(obs)} frames")
+        if seq_length is not None:
+            obs, actions = create_stacked_dataset(obs, actions, seq_length)
+        all_obs.append(obs)
+        all_actions.append(actions)
 
     observations = np.concatenate(all_obs, axis=0)
     actions = np.concatenate(all_actions, axis=0)
@@ -62,14 +81,20 @@ def create_stacked_dataset(observations, actions, seq_length):
     Each sample becomes (seq_length * num_features,) to match the training observation format.
     """
     num_frames = observations.shape[0]
-    num_features = observations.shape[1]
+    if seq_length < 1 or num_frames == 0:
+        raise ValueError("Stacking requires a positive sequence length and at least one frame")
+    if len(actions) != num_frames:
+        raise ValueError("Each observation must have a corresponding action")
+    # Match MK64Env.reset_at: repeat the initial state until enough history exists.
+    padded_obs = np.concatenate((np.repeat(observations[:1], seq_length - 1, axis=0),
+                                 observations), axis=0)
 
     stacked_obs = []
     stacked_actions = []
 
-    for i in range(seq_length - 1, num_frames):
+    for i in range(num_frames):
         # Stack the last seq_length frames
-        stack = observations[i - seq_length + 1:i + 1]  # (seq_length, num_features)
+        stack = padded_obs[i:i + seq_length]  # (seq_length, num_features)
         stacked_obs.append(stack.flatten())
         stacked_actions.append(actions[i])
 
@@ -96,22 +121,18 @@ def main():
         demo_files = sorted(glob.glob("demos/*.npz"))
 
     if not demo_files:
-        print("No demo files found. Record some demos first with: python -m src.record_demo")
-        return
+        raise ValueError("No demo files found. Record some demos first with: python -m src.record_demo")
 
     print(f"Loading {len(demo_files)} demo file(s)...")
-    observations, actions = load_demos(demo_files)
-    print(f"Total frames: {observations.shape[0]}")
-
-    # Create frame-stacked dataset
-    seq_length = args.seq_length if not args.use_transformer else args.seq_length
-    print(f"Creating stacked dataset with seq_length={seq_length}...")
-    stacked_obs, stacked_actions = create_stacked_dataset(observations, actions, seq_length)
+    seq_length = args.seq_length
+    stacked_obs, stacked_actions = load_demos(demo_files, seq_length=seq_length)
     print(f"Stacked dataset: {stacked_obs.shape[0]} samples, obs_dim={stacked_obs.shape[1]}")
 
     # Train/val split
     num_samples = stacked_obs.shape[0]
-    num_val = int(num_samples * args.val_split)
+    if num_samples < 2:
+        raise ValueError("At least two demo frames are required for training and validation")
+    num_val = min(num_samples - 1, max(1, int(num_samples * args.val_split)))
     num_train = num_samples - num_val
 
     indices = np.random.permutation(num_samples)
@@ -224,7 +245,8 @@ def main():
     print(f"\nBest validation loss: {best_val_loss:.4f}")
     print(f"Pre-trained checkpoint saved to: {args.output}")
     print(f"\nTo start PPO training from this checkpoint:")
-    print(f"  python main.py --load-checkpoint {args.output}")
+    architecture = f" --use-transformer --seq-length={seq_length}" if args.use_transformer else ""
+    print(f"  python main.py --load-checkpoint {args.output} --frame-skip=1{architecture}")
 
 
 if __name__ == "__main__":

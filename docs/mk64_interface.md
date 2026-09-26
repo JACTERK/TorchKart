@@ -10,12 +10,22 @@ At the top of `mk64_interface.lua` is a configuration block. This contains infor
 
 - Host IP
 - Port
-- Savestate Path
+- Savestate Path (loaded from `.env`)
 - Memory Domain
 
 The host IP if running the emulators on the same system as the control server will be localhost, and the port is the start of the range of ports the BizHawk clients will use. (Ex. If 20 clients are connecting, they will use ports 54321 - 54340)
 
-The savestate path is an absolute path to the savestate you create in the setup instructions in the `README.md` file.
+Set `SAVESTATE_PATH` in `.env` beside `mk64_interface.lua` to the absolute Windows
+path of the savestate you create in the `README.md` setup instructions:
+
+```dotenv
+SAVESTATE_PATH="C:/path/to/TorchKart/mk64_start.state"
+```
+
+The script reads `.env` from its own directory, regardless of BizHawk's working
+directory. An existing `SAVESTATE_PATH` process environment variable takes
+precedence. A missing or empty setting produces an error at startup. Restart the
+Lua script after changing `.env`.
 
 The memory domain (used by BizHawk to read memory from the emulator) for N64 emulation is `RDRAM`.
 
@@ -118,6 +128,13 @@ For the `S` command, the client receives 5 bytes: 1 byte for `frame_skip` follow
 
 Frame skip is used to speed up training time by repeating the same action for `n` number of frames, combining the feature data over those frames, and returning them to the server. 
 
-For the `D` command, the script reads the human's joypad input after frame advance, maps it back to the multi-discrete action encoding, and sends 54 bytes total (50 state bytes + 4 action bytes).
+For the `D` command, the script reads the human's joypad input after frame advance,
+maps it back to the multi-discrete action encoding, and sends 54 bytes total
+(50 resulting-state bytes + 4 action bytes). `joypad.get(1)` includes the analog
+`X Axis` value as well as digital buttons; BizHawk has no `joypad.getanalog` API.
+The recorder pairs that action with the preceding state (the reset response for
+the first sample). It reads each complete packet across as many TCP reads as
+necessary. `R` releases scripted digital inputs and analog holds before loading
+the savestate so human control can resume after a training session.
 
 The emulators will freeze until the control server successfully sends a command to each emulator. Under normal operation, they all wait for a successful step, and send the `emu.frameadvance()` command to the emulator to advance the game one frame.

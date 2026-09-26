@@ -226,127 +226,8 @@ class MK64Env(gym.vector.VectorEnv):
             self.reset_at(i, recover=False)
 
     def _parse_and_preprocess(self, state_bytes: bytes, env_index: int, old_wall_values: Tuple[int, int] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """
-        Takes the raw state bytes, and preprocesses it for the network. (Network likes when the values are between
-        -1 and 1).
-        Also turns the raw state bytes into a dictionary for the reward function.
-        """
-        # Try to unpack the state, error if unsuccessful
-        try:
-            raw_values = struct.unpack(self.STATE_FORMAT, state_bytes)
-        except struct.error:
-            # Return zero state on error
-            return np.zeros(self.NUM_OBS_FEATURES, dtype=np.float32), {}
-
-        state = dict(zip(self.STATE_NAMES, raw_values))
-
-        # --- Normalize values for network ---
-
-        # Velocities: Range -5 to 5 -> Map to -1.0 to 1.0
-        norm_x_vel = state["x_vel"] / 5.0
-        norm_y_vel = state["y_vel"] / 5.0
-
-        # Speed: Range 0 to 80 -> Map to 0.0 to 1.0
-        norm_speed = state["speed"] / 80.0
-
-        # Orientation: Range 0 to 65536. Convert to Sin/Cos components
-        angle_radians = (state["orientation"] / 65536.0) * 2 * np.pi
-        norm_sin_angle = np.sin(angle_radians)
-        norm_cos_angle = np.cos(angle_radians)
-
-        # Center Distance: Range -1 to 1 (Already within that range)
-        norm_center = state["track_center_dist"]
-
-        # Progress: Range 0 to 1890 -> Map to 0.0 to ~1.0
-        norm_progress = state["path_progress"] / 1900.0
-
-        # Lap: Range 0 to 3 -> Map to 0.0 to 1.0
-        norm_lap = state["lap"] / 3.0
-
-        # --- Wall Hit Logic ---
-        # If Mario hits the wall, the current value will differ from the old value.
-        wall_hit = 0.0
-        if old_wall_values is not None:
-            old_w1, old_w2 = old_wall_values
-            # Check if raw values changed
-            if state["wall_1"] != old_w1 or state["wall_2"] != old_w2:
-                wall_hit = 1.0
-
-        # --- Mushroom Count ---
-        # Fixed-point 16.16: raw value 14=3, 13=2, 12=1, 0=0
-        mushroom_raw = state["mushroom_raw"] >> 16  # Get integer part of fixed-point
-        if mushroom_raw >= 14:
-            mushroom_count = 3
-        elif mushroom_raw >= 13:
-            mushroom_count = 2
-        elif mushroom_raw >= 12:
-            mushroom_count = 1
-        else:
-            mushroom_count = 0
-        norm_mushrooms = mushroom_count / 3.0  # Normalize to 0.0 - 1.0
-
-        # --- Drift State ---
-        # 0=not drifting, 2=drifting on road, 4=drifting off-road
-        drift_active = 1.0 if state["drift_state"] != 0 else 0.0
-
-        # Drift duration counter: track how long we've been drifting (normalized by 180 frames = 3 sec)
-        if drift_active > 0.5:
-            self.drift_counters[env_index] += 1.0
-        else:
-            self.drift_counters[env_index] = 0.0
-        drift_duration = min(self.drift_counters[env_index] / 180.0, 1.0)
-
-        # --- Mushroom Boost Status ---
-        # 0=inactive, 8192=active
-        mushroom_boost_active = 1.0 if state["mushroom_boost_raw"] == 8192 else 0.0
-
-        # --- Angular Velocity ---
-        # Difference between current and previous angle, handling wraparound
-        prev_angle = self.last_angles[env_index]
-        angular_diff = angle_radians - prev_angle
-        # Handle wraparound (if diff > pi, we wrapped around)
-        if angular_diff > np.pi:
-            angular_diff -= 2 * np.pi
-        elif angular_diff < -np.pi:
-            angular_diff += 2 * np.pi
-        self.last_angles[env_index] = angle_radians
-        # Normalize: max reasonable angular velocity ~0.5 rad/step
-        angular_velocity = np.clip(angular_diff / 0.5, -1.0, 1.0)
-
-        # --- Build Observation Vector (14 features) ---
-        obs = np.array([
-            norm_x_vel,
-            norm_y_vel,
-            norm_speed,
-            norm_sin_angle,
-            norm_cos_angle,
-            norm_center,
-            wall_hit,
-            norm_progress,
-            norm_lap,
-            norm_mushrooms,
-            drift_active,
-            drift_duration,
-            mushroom_boost_active,
-            angular_velocity
-        ], dtype=np.float32)
-
-        # Return processed state dict for reward calculation later
-        processed_state_dict = {
-            "progress": state["path_progress"],
-            "lap": state["lap"],
-            "speed": state["speed"],
-            "track_center_dist": state["track_center_dist"],
-            "wall_hit": wall_hit,  # Boolean 0.0 or 1.0
-            "raw_wall_1": state["wall_1"],
-            "raw_wall_2": state["wall_2"],
-            "mushrooms": mushroom_count,
-            "drift_state": state["drift_state"],
-            "mushroom_boost_raw": state["mushroom_boost_raw"],
-            "angular_velocity": angular_diff,
-        }
-
-        return obs, processed_state_dict
+        return preprocess_state(state_bytes, self.drift_counters, self.last_angles,
+                                env_index, old_wall_values)
 
     def _calculate_reward(self, env_index: int, old_state: Dict, new_state: Dict) -> Tuple[float, bool, bool]:
         """
@@ -648,3 +529,127 @@ class MK64Env(gym.vector.VectorEnv):
                 client.close()
         self.server_socket.close()
         print("Server shut down.")
+
+
+def preprocess_state(state_bytes, drift_counters, last_angles, env_index=0, old_wall_values=None):
+    """
+    Takes the raw state bytes, and preprocesses it for the network. (Network likes when the values are between
+    -1 and 1).
+    Also turns the raw state bytes into a dictionary for the reward function.
+    """
+    # Try to unpack the state, error if unsuccessful
+    try:
+        raw_values = struct.unpack(MK64Env.STATE_FORMAT, state_bytes)
+    except struct.error:
+        # Return zero state on error
+        return np.zeros(MK64Env.NUM_OBS_FEATURES, dtype=np.float32), {}
+
+    state = dict(zip(MK64Env.STATE_NAMES, raw_values))
+
+    # --- Normalize values for network ---
+
+    # Velocities: Range -5 to 5 -> Map to -1.0 to 1.0
+    norm_x_vel = state["x_vel"] / 5.0
+    norm_y_vel = state["y_vel"] / 5.0
+
+    # Speed: Range 0 to 80 -> Map to 0.0 to 1.0
+    norm_speed = state["speed"] / 80.0
+
+    # Orientation: Range 0 to 65536. Convert to Sin/Cos components
+    angle_radians = (state["orientation"] / 65536.0) * 2 * np.pi
+    norm_sin_angle = np.sin(angle_radians)
+    norm_cos_angle = np.cos(angle_radians)
+
+    # Center Distance: Range -1 to 1 (Already within that range)
+    norm_center = state["track_center_dist"]
+
+    # Progress: Range 0 to 1890 -> Map to 0.0 to ~1.0
+    norm_progress = state["path_progress"] / 1900.0
+
+    # Lap: Range 0 to 3 -> Map to 0.0 to 1.0
+    norm_lap = state["lap"] / 3.0
+
+    # --- Wall Hit Logic ---
+    # If Mario hits the wall, the current value will differ from the old value.
+    wall_hit = 0.0
+    if old_wall_values is not None:
+        old_w1, old_w2 = old_wall_values
+        # Check if raw values changed
+        if state["wall_1"] != old_w1 or state["wall_2"] != old_w2:
+            wall_hit = 1.0
+
+    # --- Mushroom Count ---
+    # Fixed-point 16.16: raw value 14=3, 13=2, 12=1, 0=0
+    mushroom_raw = state["mushroom_raw"] >> 16  # Get integer part of fixed-point
+    if mushroom_raw >= 14:
+        mushroom_count = 3
+    elif mushroom_raw >= 13:
+        mushroom_count = 2
+    elif mushroom_raw >= 12:
+        mushroom_count = 1
+    else:
+        mushroom_count = 0
+    norm_mushrooms = mushroom_count / 3.0  # Normalize to 0.0 - 1.0
+
+    # --- Drift State ---
+    # 0=not drifting, 2=drifting on road, 4=drifting off-road
+    drift_active = 1.0 if state["drift_state"] != 0 else 0.0
+
+    # Drift duration counter: track how long we've been drifting (normalized by 180 frames = 3 sec)
+    if drift_active > 0.5:
+        drift_counters[env_index] += 1.0
+    else:
+        drift_counters[env_index] = 0.0
+    drift_duration = min(drift_counters[env_index] / 180.0, 1.0)
+
+    # --- Mushroom Boost Status ---
+    # 0=inactive, 8192=active
+    mushroom_boost_active = 1.0 if state["mushroom_boost_raw"] == 8192 else 0.0
+
+    # --- Angular Velocity ---
+    # Difference between current and previous angle, handling wraparound
+    prev_angle = last_angles[env_index]
+    angular_diff = angle_radians - prev_angle
+    # Handle wraparound (if diff > pi, we wrapped around)
+    if angular_diff > np.pi:
+        angular_diff -= 2 * np.pi
+    elif angular_diff < -np.pi:
+        angular_diff += 2 * np.pi
+    last_angles[env_index] = angle_radians
+    # Normalize: max reasonable angular velocity ~0.5 rad/step
+    angular_velocity = np.clip(angular_diff / 0.5, -1.0, 1.0)
+
+    # --- Build Observation Vector (14 features) ---
+    obs = np.array([
+        norm_x_vel,
+        norm_y_vel,
+        norm_speed,
+        norm_sin_angle,
+        norm_cos_angle,
+        norm_center,
+        wall_hit,
+        norm_progress,
+        norm_lap,
+        norm_mushrooms,
+        drift_active,
+        drift_duration,
+        mushroom_boost_active,
+        angular_velocity
+    ], dtype=np.float32)
+
+    # Return processed state dict for reward calculation later
+    processed_state_dict = {
+        "progress": state["path_progress"],
+        "lap": state["lap"],
+        "speed": state["speed"],
+        "track_center_dist": state["track_center_dist"],
+        "wall_hit": wall_hit,  # Boolean 0.0 or 1.0
+        "raw_wall_1": state["wall_1"],
+        "raw_wall_2": state["wall_2"],
+        "mushrooms": mushroom_count,
+        "drift_state": state["drift_state"],
+        "mushroom_boost_raw": state["mushroom_boost_raw"],
+        "angular_velocity": angular_diff,
+    }
+
+    return obs, processed_state_dict

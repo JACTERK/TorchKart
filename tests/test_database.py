@@ -82,6 +82,20 @@ class SettingsTests(unittest.TestCase):
 
 
 class OutageTests(unittest.TestCase):
+    def test_parent_finalization_is_optional_and_best_effort(self):
+        settings = Mock(enabled=False)
+        with patch.object(database.DatabaseSettings, "from_env", return_value=settings):
+            database.finalize_managed_run(run_args(), uuid4(), "runs/test", database.utcnow(), "failed")
+        settings.connect.assert_not_called()
+        settings.enabled = True
+        settings.connect.side_effect = OSError("password=private-secret")
+        with patch.object(database.DatabaseSettings, "from_env", return_value=settings), \
+                patch.object(database, "runtime_metadata", return_value={}), \
+                redirect_stdout(io.StringIO()) as output:
+            database.finalize_managed_run(run_args(), uuid4(), "runs/test", database.utcnow(), "failed")
+        self.assertIn("WARNING", output.getvalue())
+        self.assertNotIn("private-secret", output.getvalue())
+
     def test_cooldown_discards_records_then_reconnects(self):
         settings = Mock()
         connection = MagicMock()
@@ -145,7 +159,7 @@ class PostgresIntegrationTests(unittest.TestCase):
     def test_migrations_records_constraints_and_lineage(self):
         logger = self.logger()
         database.migrate(self.connection)
-        self.assertEqual(self.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 1)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 2)
         logger.progress(4000, 1)
         records = [race(), race(index=1), race(attempt=2, outcome="stuck")]
         logger.record_races(records)
@@ -200,12 +214,75 @@ class PostgresIntegrationTests(unittest.TestCase):
             root = Path(directory)
             migrations = root / "migrations"
             migrations.mkdir()
-            (migrations / "001_run_logging.sql").write_text("-- already applied", encoding="utf-8")
-            (migrations / "002_broken.sql").write_text("CREATE TABLE rollback_probe (id INT); SELECT missing_column;", encoding="utf-8")
+            for path in (database.ROOT / "migrations").glob("*.sql"):
+                (migrations / path.name).write_text("-- already applied", encoding="utf-8")
+            (migrations / "003_broken.sql").write_text("CREATE TABLE rollback_probe (id INT); SELECT missing_column;", encoding="utf-8")
             with patch.object(database, "ROOT", root), self.assertRaises(self.psycopg.errors.UndefinedColumn):
                 database.migrate(self.connection)
         self.assertIsNone(self.connection.execute("SELECT to_regclass('rollback_probe')").fetchone()[0])
-        self.assertEqual(self.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 1)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 2)
+
+    def test_error_columns_upgrade_existing_runs(self):
+        # Simulate a database created by the previous checkout.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "migrations").mkdir()
+            (root / "migrations" / "001_run_logging.sql").write_text(
+                (database.ROOT / "migrations" / "001_run_logging.sql").read_text(), encoding="utf-8",
+            )
+            with patch.object(database, "ROOT", root):
+                database.migrate(self.connection)
+        legacy_id = uuid4()
+        self.connection.execute("""
+            INSERT INTO runs (id, mode, config, seed, architecture, started_at, last_seen_at,
+                              status, initial_global_step, global_step, initial_update,
+                              update_number, run_dir, checkpoint, metadata)
+            VALUES (%s, 'training', '{}', 42, 'mlp', now(), now(), 'completed',
+                    0, 100, 0, 1, 'runs/legacy', '{}', '{}')
+        """, (legacy_id,))
+        database.migrate(self.connection)
+        self.assertEqual(self.connection.execute(
+            "SELECT status, global_step, error_type, error_message FROM runs WHERE id = %s", (legacy_id,),
+        ).fetchone(), ("completed", 100, None, None))
+        logger = self.logger()
+        logger.finish("failed", error=ValueError("bad checkpoint"))
+        self.assertEqual(self.connection.execute(
+            "SELECT status, error_type, error_message FROM runs WHERE id = %s", (logger.run_id,),
+        ).fetchone(), ("failed", "ValueError", "bad checkpoint"))
+
+    def test_parent_finalization_preserves_counters_lineage_and_terminal_errors(self):
+        source = self.logger()
+        logger = self.logger(checkpoint={"run_id": str(source.run_id), "global_step": 4000, "update": 1})
+        logger.progress(8000, 2)
+        logger._write()
+        with patch.object(database.DatabaseSettings, "from_env", return_value=SimpleNamespace(enabled=True, connect=self.connect)):
+            database.finalize_managed_run(run_args(), logger.run_id, "runs/fallback", database.utcnow(), "failed",
+                                         error_type="WorkerExit", error_message="Worker exited with code 1")
+        self.assertEqual(self.connection.execute(
+            "SELECT status, global_step, update_number, initial_global_step, source_run_id, run_dir FROM runs WHERE id = %s",
+            (logger.run_id,),
+        ).fetchone(), ("failed", 8000, 2, 4000, source.run_id, "runs/test"))
+        # Parent retries cannot replace the worker's more precise terminal error.
+        logger.finish("failed", error=RuntimeError("specific failure"))
+        with patch.object(database.DatabaseSettings, "from_env", return_value=SimpleNamespace(enabled=True, connect=self.connect)):
+            database.finalize_managed_run(run_args(), logger.run_id, "runs/fallback", database.utcnow(), "interrupted")
+        self.assertEqual(self.connection.execute(
+            "SELECT status, error_type, error_message FROM runs WHERE id = %s", (logger.run_id,),
+        ).fetchone(), ("failed", "RuntimeError", "specific failure"))
+
+    def test_parent_creates_missing_record_and_redacts_bounded_error(self):
+        run_id = uuid4()
+        settings = SimpleNamespace(enabled=True, connect=self.connect, password="private-password")
+        with patch.object(database.DatabaseSettings, "from_env", return_value=settings):
+            database.finalize_managed_run(run_args(seed=99), run_id, "runs/fallback", database.utcnow(), "failed",
+                                         error_type="ImportError", error_message="private-password\x00 " + "x" * 3000)
+        row = self.connection.execute(
+            "SELECT status, seed, error_type, error_message, metadata FROM runs WHERE id = %s", (run_id,),
+        ).fetchone()
+        self.assertEqual(row[:3], ("failed", 99, "ImportError"))
+        self.assertTrue(row[3].startswith("[redacted] "))
+        self.assertEqual(len(row[3]), 2000)
+        self.assertEqual(row[4]["finalization_source"], "manager")
 
 
 if __name__ == "__main__":

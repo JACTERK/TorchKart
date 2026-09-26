@@ -80,6 +80,10 @@ TensorBoard will be accessible on localhost at `http://localhost:6006`.
 
 ## Start Training
 
+To save run results in PostgreSQL, complete the [database setup](#postgresql-run-logging)
+first. The training script connects to an existing database; it does not start
+Docker or the PostgreSQL container.
+
 A single command launches the emulators and starts training:
 
 ```
@@ -110,6 +114,51 @@ python main.py --seed 42
 
 The default is `0`; accepted values range from `0` through `4294967295`. The seed is recorded in TensorBoard's hyperparameters. It controls model initialization, policy sampling, and NumPy shuffling, but does not seed Mario Kart's internal RNG or restore the RNG state of a resumed checkpoint.
 
+### Repeating Training Runs
+
+Use native Windows Python to run a batch of independent training attempts:
+
+```powershell
+python manage_runs.py --num-runs 10 --random-seeds --num-envs 20 --total-timesteps 250000000 --save-interval 60
+```
+
+The manager accepts the same training options as `main.py`, plus:
+
+| Option | Behavior |
+| --- | --- |
+| `--num-runs N` | Required positive number of attempts. Failed attempts count toward this total. |
+| `--random-seeds` | Generate a distinct random seed per attempt, in `0..4294967295`. Overrides `--seed`. Disabled by default. |
+| `--seed N` | Reuse this seed for every attempt when random generation is disabled. Default `0`. |
+
+For example, `python manage_runs.py --num-runs 3 --seed 42` repeats the default
+training configuration three times with seed 42. Each attempt starts in a fresh
+Python process with its own model, optimizer, run UUID, and output directory.
+If `--load-checkpoint` is supplied, every attempt reloads that same checkpoint;
+the timestep budget retains `main.py`'s resume semantics. The manager supports
+training only; use `main.py --eval` for evaluation.
+
+Before starting the next attempt, the manager closes all emulators belonging to
+the previous attempt and waits for their processes to exit. This includes
+replacement emulators created during crash recovery. Manually opened emulators
+are left alone. Recovery from an emulator crash still happens inside the current
+run; it does not consume another attempt. An unrecoverable training error marks
+the attempt as failed, closes its emulators, and advances to the next attempt.
+The batch stops if it cannot establish process ownership or verify cleanup.
+
+Press **Ctrl+C** to stop the entire batch. The worker gets up to 30 seconds to
+finish cleanup and logging before its processes are forcibly closed. No further
+attempts start. The console prints each UUID, seed, and outcome, then a count of
+completed, failed, and interrupted attempts. Exit codes are `0` for all completed,
+`1` for failures, `130` for interruption, and `2` for invalid CLI arguments.
+
+With [database logging](#postgresql-run-logging) enabled, each attempt gets its
+own `runs` row and effective seed. Statuses are `completed`, `failed`, and
+`interrupted`; failed runs also store `error_type` and `error_message` (up to 2,000
+characters). Python tracebacks remain in console output. Abrupt worker exits
+record an exit-code reason when no more specific error was saved. Logging stays
+best effort: disabled logging or database outages do not stop the batch, and
+records can be missing. The manager does not start PostgreSQL automatically.
+
 ### Evaluating a Checkpoint
 
 Add `--eval` to run a saved policy without training:
@@ -126,35 +175,174 @@ Match the checkpoint's architecture: for a Transformer checkpoint, also pass `--
 
 Database logging is optional and configured through `.env` in the project root.
 PostgreSQL runs in Docker Compose; training and the Windows BizHawk emulators stay
-on the host. Install the Python dependencies with `pip install -r requirements.txt`.
+on the host. Complete the following setup before launching `main.py` or
+`manage_runs.py` if you want results recorded from the first run.
 
-1. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell) if
-   `.env` does not exist. Otherwise, add the database settings from the template
-   to your existing `.env`, keeping your `SAVESTATE_PATH`.
-2. Set `POSTGRES_PASSWORD` to your local database password. The template enables
-   logging with `TORCHKART_DB_ENABLED=true`; set it to `false` to disable logging.
-3. Run `docker compose up -d --wait` from the project root.
-4. Run `python -m src.database migrate` to verify connectivity and create the tables.
-5. Start training or evaluation as usual. The console prints the full run UUID.
+### 1. Install the prerequisites
 
-Python loads the root `.env` regardless of its working directory. Existing process
-environment variables take precedence. The same `POSTGRES_USER`, `POSTGRES_PASSWORD`,
-`POSTGRES_DB`, and `POSTGRES_PORT` values configure Compose and Python;
-`POSTGRES_HOST` is the hostname used by Python (normally `127.0.0.1`). The container
-listens on port 5432 internally, and Compose publishes `POSTGRES_PORT` on localhost.
-Use single quotes around passwords containing `$` or `#` in `.env`. Credentials are
-not included in run configuration, TensorBoard, or database warning messages.
+Install and open [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/),
+using its WSL 2 backend and Linux containers. Wait until Docker Desktop reports
+that its engine is running. PostgreSQL itself runs in the container; a separate
+Windows PostgreSQL installation is unnecessary.
 
-Migrations are also applied automatically when logging connects. They are versioned
-and transactional, so existing Docker volumes receive schema updates. Changing
-database credentials in `.env` does not change credentials inside an already
-initialized volume; use PostgreSQL's role management for that.
+Open **Windows PowerShell** in the project root, beside `compose.yaml` and
+`main.py`. Use native Windows Python and activate the same Python environment you
+will use for training. Check Docker and install the Python dependencies:
+
+```powershell
+docker version
+docker compose version
+python -m pip install -r requirements.txt
+python -m pip install tensorboard
+```
+
+`docker version` should show both client and server details. The requirements
+include `psycopg[binary]` (the PostgreSQL driver) and `python-dotenv` (the `.env`
+loader). TensorBoard is also imported by the training entrypoint, even if you do
+not open its dashboard. Complete the ROM, BizHawk, and save-state setup above
+before starting training.
+
+### 2. Configure the shared environment file
+
+Create `.env` from the template only if it does not already exist:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+Edit `.env` and add or update these settings, keeping your existing
+`SAVESTATE_PATH`. Replace the example password with a password of your own before
+starting the container:
+
+```dotenv
+TORCHKART_DB_ENABLED=true
+POSTGRES_HOST=127.0.0.1
+POSTGRES_PORT=5432
+POSTGRES_DB=torchkart
+POSTGRES_USER=torchkart
+POSTGRES_PASSWORD='replace-with-your-own-password'
+```
+
+| Setting | Purpose |
+| --- | --- |
+| `TORCHKART_DB_ENABLED` | Enables Python database logging. If omitted or `false`, training runs without connecting to PostgreSQL. It does not start or stop Docker. |
+| `POSTGRES_HOST` | Address Python connects to. Keep `127.0.0.1` for this local Docker setup. |
+| `POSTGRES_PORT` | Port on your Windows host. Default `5432`; use another free port such as `5433` if needed. |
+| `POSTGRES_DB` | Database created on the container's first initialization and selected by Python. Default `torchkart`. |
+| `POSTGRES_USER` | Database role created on first initialization and used by Python. Default `torchkart`. |
+| `POSTGRES_PASSWORD` | Password assigned to that role on first initialization and used by Python. Required when logging is enabled. |
+
+Compose and Python read the same `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+and `POSTGRES_PORT` values. The container always listens on port `5432` internally;
+Compose publishes it at `127.0.0.1:POSTGRES_PORT`. For example, setting
+`POSTGRES_PORT=5433` makes Python connect to `127.0.0.1:5433` without editing
+`compose.yaml`. The training CLI's `--host` and `--port` configure emulator
+communication, not this database connection.
+
+Keep `.env` beside `compose.yaml`, not inside `src/`. Python loads this root file
+explicitly; run the commands here from the project root so Compose uses it too.
+Existing process environment variables take precedence over `.env`, so remove or
+update stale `POSTGRES_*` or `TORCHKART_DB_ENABLED` overrides in your terminal.
+Use single quotes around passwords containing `$` or `#`. `.env` is ignored by
+Git, and database credentials are excluded from run configuration, TensorBoard,
+and database warning messages.
+
+### 3. Start PostgreSQL and wait for readiness
+
+```powershell
+docker compose up -d --wait postgres
+docker compose ps postgres
+```
+
+The first start downloads the `postgres:18` image and initializes the configured
+database and role in the persistent `postgres_data` volume. Later starts reuse
+that data. The [Compose `--wait` option](https://docs.docker.com/reference/cli/docker/compose/up/)
+waits for the service's health check; `docker compose ps postgres` should show
+`healthy`. Leave Docker Desktop and the container running while TorchKart runs.
+
+The initialization settings apply only to an empty data directory. Editing the
+database name, user, or password in `.env` later does not update an existing
+database or role. See the [official PostgreSQL image documentation](https://hub.docker.com/_/postgres)
+for initialization behavior. To keep existing results, restore the original
+settings or update the database/role through PostgreSQL before changing the
+matching client settings.
+
+### 4. Verify Python access and create the schema
+
+In the same Python environment and terminal that will launch training, run:
+
+```powershell
+python -m src.database migrate
+```
+
+The expected output is:
+
+```text
+Database migrations applied.
+```
+
+This connects through the configured host port using Python's credentials and
+applies pending SQL files in `migrations/`. It creates the `runs`, `races`, and
+`training_updates` tables and tracks applied files in `schema_migrations`.
+Migrations are transactional and safe to rerun, including after updating the
+checkout while keeping an existing Docker volume. This command does not launch
+emulators or create a training run.
+
+**The database is ready when the container is healthy and this command exits
+successfully.** The container health check alone does not verify Python's
+credentials or the application schema. If migration fails, resolve the error
+before launching a run whose results you need to save.
+
+### 5. Launch training, and repeat after a restart
+
+After setup, use this PowerShell sequence before starting a training session.
+The checks stop the sequence if PostgreSQL cannot start or migration fails:
+
+```powershell
+docker compose up -d --wait postgres
+if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL did not become ready.' }
+
+python -m src.database migrate
+if ($LASTEXITCODE -ne 0) { throw 'Database connectivity or migration check failed.' }
+
+python main.py --num-envs=20 --total-timesteps=250000000 --save-interval=60
+```
+
+Start Docker Desktop first after rebooting your computer. Replace the final
+command with your evaluation command or `python manage_runs.py` invocation and
+its required arguments when using those entrypoints. They use the same database
+settings; neither starts PostgreSQL for you.
+
+The console prints a run UUID. Use the [queries below](#querying-results) to
+confirm its row appears in `runs`. Run the migration check again after changing
+database settings or updating the checkout. Logging also applies migrations when
+it connects, but its failures only warn and allow training to continue; the
+explicit check above catches setup problems before any results can be missed.
+
+### Troubleshooting setup
+
+| Symptom | What to check |
+| --- | --- |
+| `docker` is unavailable, or Docker cannot connect to its daemon | Install/start Docker Desktop, reopen PowerShell if needed, and confirm `docker version` shows a server. Use Linux containers. |
+| Compose rejects `--wait` | Update Docker Desktop/Compose to a version supporting `docker compose up --wait`. |
+| Compose asks for `POSTGRES_PASSWORD` | Set a nonempty password in the root `.env` and run Compose from that directory. |
+| Host port is already allocated | Set `POSTGRES_PORT` to a free port such as `5433`, then rerun `docker compose up -d --wait postgres` and migration. |
+| The container does not become healthy | Run `docker compose logs --tail=100 postgres` to inspect PostgreSQL's startup error. |
+| Migration reports `ModuleNotFoundError` | Install `requirements.txt` with the same `python -m pip` interpreter used to run migration and training. |
+| Migration reports `ValueError` | Set `TORCHKART_DB_ENABLED=true`, a nonempty password, and an integer port between `1` and `65535`; check terminal environment overrides. |
+| Migration reports `OperationalError` | Check container health, host/port, database name, and credentials. On an existing volume, use the credentials originally initialized or change the role through PostgreSQL. |
+| Migration reports another schema error | Use a checkout containing all migrations already applied to this database and a role permitted to apply pending migrations. |
+| Training starts but no results appear | Confirm logging is enabled and rerun migration in the launch terminal. Watch for database warnings; a successful training launch alone does not prove logging works. |
+
+Database warnings intentionally omit full exception messages to avoid exposing
+credentials. Records missed during an outage are not replayed. For shutdown,
+persistent storage, and backups, see [Persistence and backups](#persistence-and-backups).
 
 ### What is stored
 
 | Table | Records |
 | --- | --- |
-| `runs` | One UUID per invocation, resolved CLI configuration and effective observation/action sizes, seed, architecture, runtime versions/device, Git revision/dirty flag, lifecycle timestamps/status, latest counters, checkpoint provenance, and optional source-run FK. |
+| `runs` | One UUID per invocation, resolved CLI configuration and effective observation/action sizes, seed, architecture, runtime versions/device, Git revision/dirty flag, lifecycle timestamps/status, optional error type/message, latest counters, checkpoint provenance, and optional source-run FK. |
 | `races` | One row per started attempt, with a `run_id` FK, environment/attempt number, outcome, step/update counters, duration, reward, speed, wall hits, progress, drift boosts, and mushroom usage/waste. |
 | `training_updates` | One row per PPO update: learning rate, throughput, elapsed time, losses, entropy, KL, clipping, gradient norm, explained variance, head entropies, and checkpoint path when saved. |
 
@@ -209,7 +397,8 @@ docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 List runs and retrieve completed races for a run:
 
 ```sql
-SELECT id, mode, architecture, seed, started_at, status, lost_races, lost_updates
+SELECT id, mode, architecture, seed, started_at, status, error_type, error_message,
+       lost_races, lost_updates
 FROM runs ORDER BY started_at DESC;
 
 -- In psql, substitute the UUID printed by training:
@@ -263,7 +452,10 @@ docker compose exec postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES
 ### Tests
 
 Run `python -m unittest discover -s tests -v`. Emulator tests use fake sockets and
-real CPU policy inference. PostgreSQL integration tests are opt-in: set
+real CPU policy inference. Manager tests cover attempt counts, seed selection,
+error continuation, and interrupt cleanup. On native Windows, the suite also
+checks real process-tree cleanup with harmless Python workers and emulators
+represented by sleeping processes. PostgreSQL integration tests are opt-in: set
 `TORCHKART_TEST_DATABASE_URL` to a test PostgreSQL connection string before running
 the suite. Each test creates and drops its own uniquely named schema; the test
 account needs permission to create schemas. Tests do not use the application's

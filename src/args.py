@@ -2,7 +2,7 @@ import argparse
 import os
 
 
-def parse_args():
+def build_parser(*, include_eval=True):
     parser = argparse.ArgumentParser(description="PPO training and evaluation for Mario Kart 64")
 
     # Environment Args
@@ -68,10 +68,16 @@ def parse_args():
                         help="Save a model checkpoint every N updates.")
     parser.add_argument("--load-checkpoint", type=str, default=None,
                         help="Path to a .pth checkpoint to resume training or evaluate with --eval.")
-    parser.add_argument("--eval", action="store_true",
-                        help="Evaluate --load-checkpoint using the most likely actions until Ctrl+C, without training.")
+    if include_eval:
+        parser.add_argument("--eval", action="store_true",
+                            help="Evaluate --load-checkpoint using the most likely actions until Ctrl+C, without training.")
+    else:
+        parser.set_defaults(eval=False)
 
-    args = parser.parse_args()
+    return parser
+
+
+def validate_args(parser, args):
     if not 0 <= args.seed <= 2**32 - 1:
         parser.error("--seed must be between 0 and 4294967295")
     if args.eval:
@@ -83,3 +89,8 @@ def parse_args():
         args.batch_size = int(args.num_envs * args.num_steps)
         args.minibatch_size = int(args.batch_size // args.num_minibatches)
     return args
+
+
+def parse_args(argv=None):
+    parser = build_parser()
+    return validate_args(parser, parser.parse_args(argv))

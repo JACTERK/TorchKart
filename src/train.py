@@ -14,25 +14,33 @@ from src.args import parse_args
 from src.environment import MK64Env
 from src.agent import ActorCriticMLP, ActorCriticTransformer
 from src.emulator_manager import EmulatorManager
-from src.database import NullRunLogger, create_run_logger
+from src.database import create_run_logger
 
 
 def main():
-    args = parse_args()
+    return run(parse_args())
+
+
+def run(args, *, run_id=None, run_dir=None):
+    """Execute one independent invocation, including logging and resource cleanup."""
     mode = "Evaluation" if args.eval else "Training"
-
-    device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
-    print(f"Using device: {device}")
-
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if args.torch_deterministic:
-        torch.backends.cudnn.deterministic = True
-
-    run_id = uuid4()
-    logger = NullRunLogger(run_id)
+    run_id = run_id or uuid4()
+    run_prefix = "MK64_EVAL" if args.eval else "MK64_PPO"
+    run_dir = run_dir or f"runs/{run_prefix}_{int(time.time())}_{str(run_id)[:8]}"
+    logger = None
+    device = "unknown"
+    checkpoint = None
     status = "failed"
+    error = None
+    print(f"Run ID: {run_id}")
     try:
+        device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
+        print(f"Using device: {device}")
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if args.torch_deterministic:
+            torch.backends.cudnn.deterministic = True
+
         # Read the checkpoint before launching emulators. Evaluation never falls
         # back to randomly initialized weights if a checkpoint cannot be loaded.
         checkpoint = None
@@ -47,10 +55,7 @@ def main():
 
         # Close all acquired resources, including when setup or inference fails.
         with ExitStack() as cleanup:
-            run_prefix = "MK64_EVAL" if args.eval else "MK64_PPO"
-            run_dir = f"runs/{run_prefix}_{int(time.time())}_{str(run_id)[:8]}"
             logger = create_run_logger(args, device, run_dir, checkpoint, run_id)
-            print(f"Run ID: {run_id}")
             writer = SummaryWriter(run_dir)
             cleanup.callback(writer.close)
             writer.add_text("run_id", str(run_id))
@@ -107,11 +112,20 @@ def main():
         status = "interrupted"
         print(f"\n{mode} interrupted.")
     except Exception as e:
+        error = e
         print(f"\n{mode} failed: {e}")
         raise
     finally:
-        logger.finish(status)
+        if logger is None:
+            # Setup/checkpoint failures must also have their own run record.
+            valid_checkpoint = checkpoint if isinstance(checkpoint, dict) and "agent_state_dict" in checkpoint else None
+            logger = create_run_logger(args, device, run_dir, valid_checkpoint, run_id)
+        if error is None:
+            logger.finish(status)
+        else:
+            logger.finish(status, error=error)
         print(f"{mode} finished.")
+    return status
 
 
 def _record_races(envs, writer, logger):

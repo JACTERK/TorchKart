@@ -318,7 +318,7 @@ class RuntimeTests(unittest.TestCase):
             self.run_main("--eval", "--load-checkpoint", path)
         self.assert_cleaned_up()
         self.assertIn("Evaluation failed: lost connection", self.output.getvalue())
-        self.logger.finish.assert_called_once_with("failed")
+        self.logger.finish.assert_called_once_with("failed", error=self.env.failure)
         self.env.finish_active_attempts.assert_called_once_with("error")
 
     def test_setup_failure_cleans_up_acquired_resources(self):
@@ -327,6 +327,22 @@ class RuntimeTests(unittest.TestCase):
             self.run_main()
         self.manager.shutdown.assert_called_once_with()
         self.writer.close.assert_called_once_with()
+
+    def test_invalid_checkpoint_is_logged_as_failed(self):
+        path = self.checkpoint({"invalid": True})
+        with self.assertRaises(ValueError) as error:
+            self.run_main("--load-checkpoint", path)
+        self.logger.finish.assert_called_once_with("failed", error=error.exception)
+        self.manager_factory.assert_not_called()
+
+    def test_run_accepts_assigned_identity_and_reports_interrupt(self):
+        run_id = uuid4()
+        args = parse("--num-envs", "2", "--num-steps", "2", "--num-minibatches", "1",
+                     "--total-timesteps", "8", "--update-epochs", "1")
+        self.assertEqual(train.run(args, run_id=run_id, run_dir="runs/assigned"), "interrupted")
+        self.assertIn(str(run_id), self.output.getvalue())
+        self.assertEqual(self.writer_factory.call_args.args, ("runs/assigned",))
+        self.assert_cleaned_up()
 
     def test_remaining_cleanup_runs_if_environment_close_fails(self):
         self.env.close.side_effect = RuntimeError("close failed")

@@ -139,12 +139,13 @@ class NullRunLogger:
     def record_update(self, metrics):
         pass
 
-    def finish(self, status):
+    def finish(self, status, error=None, *, error_type=None, error_message=None):
         pass
 
 
 class PostgresRunLogger(NullRunLogger):
-    def __init__(self, settings, args, device, run_dir, checkpoint=None, run_id=None):
+    def __init__(self, settings, args, device, run_dir, checkpoint=None, run_id=None,
+                 *, finalize_only=False, started_at=None):
         super().__init__(run_id)
         self.settings = settings
         self.connection = None
@@ -157,9 +158,12 @@ class PostgresRunLogger(NullRunLogger):
         self.update_number = int(checkpoint.get("update", 0)) if not args.eval else 0
         self.initial_global_step = self.global_step
         self.initial_update = self.update_number
-        self.started_at = utcnow()
+        self.started_at = started_at or utcnow()
         self.ended_at = None
         self.status = "running"
+        self.error_type = None
+        self.error_message = None
+        self.finalize_only = finalize_only
         self.mode = "evaluation" if args.eval else "training"
         self.config = json_value(dict(vars(args)))
         self.config.update(stack_size=args.seq_length if args.use_transformer else 8,
@@ -173,28 +177,39 @@ class PostgresRunLogger(NullRunLogger):
             self.source_run_id = UUID(str(checkpoint["run_id"]))
         except (KeyError, ValueError, TypeError):
             self.source_run_id = None
-        self._write()
+        if not finalize_only:
+            self._write()
 
     def _sync_run(self):
         from psycopg.types.json import Jsonb
 
+        # A supervisor knows the outcome, but never the child's latest counters.
+        conflict = """
+            ended_at = EXCLUDED.ended_at, last_seen_at = EXCLUDED.last_seen_at,
+            status = EXCLUDED.status, error_type = EXCLUDED.error_type,
+            error_message = EXCLUDED.error_message
+        """
+        if self.finalize_only:
+            conflict += " WHERE runs.status = 'running'"
+        else:
+            conflict += """, global_step = EXCLUDED.global_step,
+                update_number = EXCLUDED.update_number, lost_races = EXCLUDED.lost_races,
+                lost_updates = EXCLUDED.lost_updates
+            """
         self.connection.execute("""
             INSERT INTO runs (
                 id, mode, config, seed, architecture, started_at, ended_at, last_seen_at,
                 status, initial_global_step, global_step, initial_update, update_number,
-                run_dir, source_run_id, checkpoint, metadata, lost_races, lost_updates
+                run_dir, source_run_id, checkpoint, metadata, lost_races, lost_updates,
+                error_type, error_message
             ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                (SELECT id FROM runs WHERE id = %s),%s,%s,%s,%s)
+                (SELECT id FROM runs WHERE id = %s),%s,%s,%s,%s,%s,%s)
             ON CONFLICT (id) DO UPDATE SET
-                ended_at = EXCLUDED.ended_at, last_seen_at = EXCLUDED.last_seen_at,
-                status = EXCLUDED.status, global_step = EXCLUDED.global_step,
-                update_number = EXCLUDED.update_number, lost_races = EXCLUDED.lost_races,
-                lost_updates = EXCLUDED.lost_updates
-        """, (self.run_id, self.mode, Jsonb(self.config), self.config["seed"], self.architecture,
+        """ + conflict, (self.run_id, self.mode, Jsonb(self.config), self.config["seed"], self.architecture,
               self.started_at, self.ended_at, utcnow(), self.status, self.initial_global_step,
               self.global_step, self.initial_update, self.update_number, self.run_dir,
               self.source_run_id, Jsonb(json_value(self.checkpoint)), Jsonb(self.metadata),
-              self.lost_races, self.lost_updates))
+              self.lost_races, self.lost_updates, self.error_type, self.error_message))
 
     def _disconnect(self):
         if self.connection is not None:
@@ -284,8 +299,19 @@ class PostgresRunLogger(NullRunLogger):
                   Jsonb(json_value(metrics["head_entropies"])), metrics.get("checkpoint_path")))
         self._write(insert, updates=1)
 
-    def finish(self, status):
+    def finish(self, status, error=None, *, error_type=None, error_message=None):
         self.status = status
+        if error is not None:
+            error_type, error_message = type(error).__name__, str(error)
+        self.error_type = error_type
+        self.error_message = error_message
+        if error_message is not None:
+            # Keep the database's credential-redaction policy for stored errors too.
+            message = error_message.replace("\x00", "")
+            for password in (getattr(self.settings, "password", None), os.getenv("POSTGRES_PASSWORD")):
+                if isinstance(password, str) and password:
+                    message = message.replace(password, "[redacted]")
+            self.error_message = message[:2000]
         self.ended_at = utcnow()
         self._write()
         self._disconnect()
@@ -304,6 +330,30 @@ def create_run_logger(args, device, run_dir, checkpoint, run_id):
     if not settings.enabled:
         return NullRunLogger(run_id)
     return PostgresRunLogger(settings, args, device, run_dir, checkpoint, run_id)
+
+
+def finalize_managed_run(args, run_id, run_dir, started_at, status,
+                         *, error_type=None, error_message=None):
+    """Best-effort fallback after worker exit; preserve existing terminal records.
+
+    Missing rows get the configuration known by the manager. Runtime device and
+    checkpoint counters are unknown if the worker died before registering them.
+    """
+    logger = None
+    try:
+        settings = DatabaseSettings.from_env()
+        if not settings.enabled:
+            return
+        logger = PostgresRunLogger(settings, args, "unknown", run_dir, run_id=run_id,
+                                   finalize_only=True, started_at=started_at)
+        logger.metadata["finalization_source"] = "manager"
+        logger.finish(status, error_type=error_type, error_message=error_message)
+    except Exception as error:
+        print(f"WARNING: Could not finalize managed run ({type(error).__name__}). "
+              "Check .env and PostgreSQL.")
+    finally:
+        if logger is not None:
+            logger._disconnect()
 
 
 def main():

@@ -44,7 +44,7 @@ The current memory map reads 50 bytes across 13 addresses:
 | `0x0F69C4`   | 4     | x velocity            | float             | Kart's X-axis velocity                                  |
 | `0x0F69CC`   | 4     | y velocity            | float             | Kart's Y-axis velocity                                  |
 | `0x0F69C8`   | 4     | z velocity            | float             | Kart's Z-axis velocity                                  |
-| `0x163288`   | 4     | path progress         | signed int        | Progress along the track (0 to ~1000)                   |
+| `0x163288`   | 4     | path progress         | signed int        | Path points traversed, cumulative across laps (~1,890 over three laps of Luigi Raceway) |
 | `0x164390`   | 4     | lap                   | signed int        | Current lap (-1 = behind start line, 3 = finished)      |
 | `0x0F69BC`   | 2     | orientation           | unsigned short    | Heading angle (0 to 65535)                              |
 | `0x0F6BC4`   | 4     | wall_1                | fixed-point 16.16 | Wall proximity sensor 1                                 |
@@ -53,7 +53,12 @@ The current memory map reads 50 bytes across 13 addresses:
 | `0x18CFE4`   | 4     | speed                 | float             | Current speed                                           |
 | `0x0F69A0`   | 4     | mushroom count        | fixed-point 16.16 | Mushroom count (14=3, 13=2, 12=1, 0=0)                  |
 | `0x0E9E74`   | 4     | drift state           | unsigned int      | 0=not drifting, 2=drifting on road, 4=drifting off-road |
-| `0x0F6A4C`   | 4     | mushroom boost        | unsigned int      | 0=inactive, 8192=active (resets on expiry or wall hit)  |
+| `0x0F6A4C`   | 4     | player effects        | unsigned bitfield | Mini-turbo `0x100`, mushroom boost `0x2000`; flags can coexist |
+
+Python keeps the name `mushroom_boost_raw` for the player-effects field so that
+checkpoints and demos stay compatible. The mushroom-boost observation still matches
+the exact value `8192`. The `drift_boosts` metric counts rising edges of the
+mini-turbo bit `0x100`. The reward does not use this field.
 
 
 ### `STEERING_VALUES`

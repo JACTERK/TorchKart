@@ -22,15 +22,21 @@ with patch.dict(sys.modules, {
     spec.loader.exec_module(environment)
 
 
-def state(lap=0, progress=0, speed=50):
-    return struct.pack(">fffiiHiiffiii", 1, 0, 0, progress, lap, 0, 0, 0, 0, speed, 14 << 16, 0, 0)
+MK64Env = environment.MK64Env
+STEP_TIME_PENALTY = MK64Env.TIME_PENALTY_PER_SECOND * 4 / 60  # 0.25 at the default frame_skip
+
+
+def state(lap=0, progress=0, speed=50, wall_1=0, wall_2=0, effects=0,
+          mushroom_raw=14 << 16, drift=0, center=0, orientation=0):
+    return struct.pack(">fffiiHiiffiii", 1, 0, 0, progress, lap, orientation, wall_1, wall_2,
+                       center, speed, mushroom_raw, drift, effects)
 
 
 class RaceTrackingTests(unittest.TestCase):
     def setUp(self):
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
 
-    def make_env(self, count=2):
+    def make_env(self, count=2, frame_skip=4):
         self.clients = [Mock() for _ in range(count)]
         for client in self.clients:
             client.recv.return_value = state()
@@ -38,7 +44,8 @@ class RaceTrackingTests(unittest.TestCase):
         self.server.accept.side_effect = [(client, ("127.0.0.1", 1000 + i)) for i, client in enumerate(self.clients)]
         self.manager = Mock()
         with patch.object(environment.socket, "socket", return_value=self.server):
-            env = environment.MK64Env(count, "127.0.0.1", 54321, emulator_manager=self.manager)
+            env = environment.MK64Env(count, "127.0.0.1", 54321, frame_skip=frame_skip,
+                                      emulator_manager=self.manager)
         env.reset()
         self.addCleanup(env.close)
         self.env = env
@@ -53,6 +60,128 @@ class RaceTrackingTests(unittest.TestCase):
 
     def step(self):
         return self.env.step(np.zeros((self.env.num_envs, 4), dtype=np.int64))
+
+    def step_with(self, *states):
+        for client, response in zip(self.clients, states):
+            client.recv.return_value = response
+        return self.step()
+
+    def assert_reward_components(self, episode):
+        components = episode["reward_components"]
+        self.assertEqual(set(components), set(MK64Env.REWARD_COMPONENTS))
+        self.assertAlmostEqual(sum(components.values()), episode["r"])
+
+    def complete_race(self, progress_steps, frame_skip=4):
+        env = self.make_env(1, frame_skip=frame_skip)
+        responses = [state(progress=progress, lap=3 if i == len(progress_steps) - 1 else 0)
+                     for i, progress in enumerate(progress_steps)]
+        # The extra state answers the reset that follows the finish.
+        self.clients[0].recv.side_effect = responses + [state()]
+        for _ in progress_steps:
+            self.step()
+        record, = env.drain_race_records()
+        self.assertEqual(record["outcome"], "completed")
+        self.assert_reward_components(record["episode"])
+        return record["episode"]
+
+    def test_speed_alone_earns_nothing(self):
+        self.make_env(3)
+        for progress in (4, 2, 2):
+            rewards = self.step_with(*(state(progress=progress, speed=speed) for speed in (0, 80, 120)))[1]
+            self.assertEqual(rewards[0], rewards[1])
+            self.assertEqual(rewards[0], rewards[2])
+
+    def test_signed_progress_and_time_penalty(self):
+        env = self.make_env(1)
+        # The counter is cumulative across laps, so a lap change adds no extra progress.
+        for lap, progress, expected, stuck_steps in (
+            (0, 4, 1.75, 0), (0, 2, -1.25, 1), (1, 3, 0.25, 0), (1, 3, -0.25, 1),
+        ):
+            reward = self.step_with(state(lap=lap, progress=progress))[1][0]
+            self.assertAlmostEqual(float(reward), expected)
+            self.assertEqual(env.stuck_counter[0], stuck_steps)
+
+    def test_first_step_is_measured_against_the_reset_state(self):
+        env = self.make_env(1)
+        start = dict(progress=100, wall_1=5, wall_2=7, effects=0x100)
+        self.clients[0].recv.return_value = state(**start)
+        env.reset_at(0)
+        reward = self.step_with(state(**{**start, "progress": 102}))[1][0]
+        self.assertAlmostEqual(float(reward), 1.0 - STEP_TIME_PENALTY)
+        self.assertEqual(env.episode_wall_hits[0], 0)
+        self.assertEqual(env.episode_drift_boosts[0], 0)
+
+    def test_faster_finish_has_higher_return_for_equal_progress(self):
+        fast = self.complete_race([5, 10])
+        slow = self.complete_race([2, 4, 6, 8, 10])
+        self.assertAlmostEqual(fast["r"] - slow["r"], 3 * STEP_TIME_PENALTY)
+        self.assertLess(fast["race_time"], slow["race_time"])
+        for name in ("progress", "finish"):
+            self.assertEqual(fast["reward_components"][name], slow["reward_components"][name])
+
+    def test_time_penalty_is_per_simulated_second(self):
+        for frame_skip in (1, 4, 8):
+            with self.subTest(frame_skip=frame_skip):
+                episode = self.complete_race(list(range(frame_skip, 17, frame_skip)), frame_skip=frame_skip)
+                self.assertAlmostEqual(episode["race_time"], 16 / 60)
+                self.assertAlmostEqual(episode["reward_components"]["time"], -1.0)
+                self.assertAlmostEqual(episode["r"], 107.0)
+
+    def test_wall_penalty_is_flat_per_detected_hit(self):
+        for speed in (0, 80, 120):
+            with self.subTest(speed=speed):
+                env = self.make_env(2)
+                # A change in either raw value is one hit; unchanged values do not count again.
+                for progress, walls, hits in ((2, (1, 0), 1), (4, (1, 0), 0), (6, (1, 1), 1), (8, (2, 2), 1)):
+                    rewards = self.step_with(
+                        state(progress=progress, speed=speed),
+                        state(progress=progress, speed=speed, wall_1=walls[0], wall_2=walls[1]))[1]
+                    self.assertAlmostEqual(float(rewards[0] - rewards[1]), hits * MK64Env.WALL_PENALTY)
+                env.finish_active_attempts("interrupted")
+                episodes = [record["episode"] for record in env.drain_race_records()]
+                self.assertEqual(episodes[1]["wall_hits"], 3)
+                self.assertEqual(episodes[1]["reward_components"]["wall"], -3 * MK64Env.WALL_PENALTY)
+                for episode in episodes:
+                    self.assert_reward_components(episode)
+
+    def test_finishing_takes_precedence_over_stuck(self):
+        env = self.make_env(1)
+        for _ in range(60):
+            self.step()
+        self.clients[0].recv.side_effect = [state(lap=3), state()]
+        self.step()
+        record, = env.drain_race_records()
+        self.assertEqual(record["outcome"], "completed")
+        self.assertEqual(record["episode"]["reward_components"]["stuck"], 0)
+        self.assertEqual(record["episode"]["reward_components"]["finish"], MK64Env.FINISH_REWARD)
+        self.assert_reward_components(record["episode"])
+
+    def test_mini_turbos_are_counted_without_changing_reward(self):
+        env = self.make_env(1)
+        # Drift releases and mushroom boosts (0x2000) are not mini-turbos (0x100).
+        for effects, drift, mini_turbos in (
+            (0, 2, 0), (0x2000, 0, 0), (0x2100, 2, 1), (0x2102, 0, 1), (0x100, 0, 1), (0, 2, 1), (0x100, 0, 2),
+        ):
+            observations, rewards, *_ = self.step_with(state(effects=effects, drift=drift, speed=80))
+            self.assertAlmostEqual(float(rewards[0]), -STEP_TIME_PENALTY)
+            self.assertEqual(env.episode_drift_boosts[0], mini_turbos)
+            # The mushroom-boost observation is unchanged: it still matches the exact value only.
+            self.assertEqual(observations[0].reshape(8, 14)[-1, 12], float(effects == 0x2000))
+
+        # A mini-turbo already active in the reset state is not a new activation.
+        self.clients[0].recv.return_value = state(effects=0x100)
+        env.reset_at(0)
+        self.step()
+        self.assertEqual(env.episode_drift_boosts[0], 0)
+
+    def test_mushroom_use_is_tracked_without_changing_reward(self):
+        env = self.make_env(2)
+        # Both envs turn slowly into a wall; only env 1 uses a mushroom.
+        turn = dict(progress=2, speed=30, center=0.8, orientation=10000, wall_1=1)
+        rewards = self.step_with(state(**turn), state(**turn, mushroom_raw=13 << 16))[1]
+        self.assertEqual(rewards[0], rewards[1])
+        self.assertEqual(env.episode_mushrooms_used.tolist(), [0, 1])
+        self.assertEqual(env.episode_mushrooms_wasted.tolist(), [0, 2])
 
     def test_simultaneous_finishes_and_no_empty_shutdown_attempts(self):
         env = self.make_env()
@@ -70,6 +199,10 @@ class RaceTrackingTests(unittest.TestCase):
             self.assertEqual(record["episode"]["l"], 1)
             self.assertIsNotNone(record["started_at"].tzinfo)
             self.assertGreaterEqual(record["wall_duration_seconds"], 0)
+            self.assertEqual(record["episode"]["reward_components"]["finish"], MK64Env.FINISH_REWARD)
+            self.assert_reward_components(record["episode"])
+        # The finish reset clears the totals the records were snapshotted from.
+        self.assertTrue(all(np.all(totals == 0) for totals in env.episode_reward_components.values()))
         env.finish_active_attempts("run_end")
         self.assertEqual(env.drain_race_records(), [])
         for client in self.clients:
@@ -88,6 +221,12 @@ class RaceTrackingTests(unittest.TestCase):
         self.assertNotIn("race_time", records[0]["episode"])
         self.assertTrue(records[0]["episode"]["stuck_termination"])
         self.assertEqual(env.episode_lengths[0], 0)
+        components = records[0]["episode"]["reward_components"]
+        self.assertAlmostEqual(components["time"], -61 * STEP_TIME_PENALTY)
+        self.assertEqual(components["stuck"], -MK64Env.STUCK_PENALTY)
+        self.assertEqual(components["finish"], 0)
+        self.assert_reward_components(records[0]["episode"])
+        self.assertTrue(all(totals[0] == 0 for totals in env.episode_reward_components.values()))
 
     def test_crash_preserves_finish_and_accounts_for_other_reset(self):
         env = self.make_env(3)
@@ -106,6 +245,8 @@ class RaceTrackingTests(unittest.TestCase):
         self.assertEqual(records[1]["episode"]["l"], 2)
         self.assertEqual(records[2]["episode"]["l"], 2)
         self.assertEqual([item["final_info"]["episode"]["l"] for item in result[4]], [1, 2, 2])
+        for record in records.values():
+            self.assert_reward_components(record["episode"])
         self.manager.shutdown.assert_called_once()
         env.finish_active_attempts("interrupted")
         self.assertEqual(env.drain_race_records(), [])
@@ -130,6 +271,8 @@ class RaceTrackingTests(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in records], ["emulator_error", "completed"])
         self.assertEqual(records[0]["episode"]["l"], 0)
         self.assertIsNone(records[0]["episode"]["avg_speed"])
+        for record in records:
+            self.assert_reward_components(record["episode"])
 
     def test_shutdown_only_finalizes_started_attempts_once(self):
         env = self.make_env(1)
@@ -143,6 +286,7 @@ class RaceTrackingTests(unittest.TestCase):
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["outcome"], outcome)
             self.assertEqual(records[0]["episode"]["l"], 1)
+            self.assert_reward_components(records[0]["episode"])
             env.reset()
 
 

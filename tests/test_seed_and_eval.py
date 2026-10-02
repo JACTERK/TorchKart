@@ -246,6 +246,19 @@ class RuntimeTests(unittest.TestCase):
         self.manager.shutdown.assert_called_once_with()
         self.writer.close.assert_called_once_with()
 
+    def test_reward_components_are_logged_separately(self):
+        components = {"progress": 5.0, "time": -0.5, "wall": -1.0, "finish": 100.0, "stuck": 0.0}
+        train._log_episode(self.writer, {"r": 103.5, "l": 2, "final_lap": 3, "reward_components": components}, 0, 42)
+        logged = self.writer.add_scalar.call_args_list
+        self.assertIn(call("charts/episodic_return", 103.5, 42), logged)
+        for name, value in components.items():
+            self.assertIn(call(f"rewards/{name}", value, 42), logged)
+
+        # Episodes without components (e.g. from older code paths) log no reward breakdown.
+        self.writer.reset_mock()
+        train._log_episode(self.writer, {"r": 1.0, "l": 1}, 0, 43)
+        self.assertFalse(any(entry.args[0].startswith("rewards/") for entry in self.writer.add_scalar.call_args_list))
+
     def test_seed_applied_before_initialization(self):
         for flags in ((), ("--seed", "0"), ("--seed", "42"), ("--seed", "42")):
             self.run_main("--total-timesteps", "0", *flags)

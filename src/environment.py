@@ -10,6 +10,11 @@ import numpy as np
 from gymnasium.spaces import Box, MultiDiscrete
 
 
+# The final state field (mushroom_boost_raw) is the player's effects bitfield.
+# Its name and wire layout are kept for checkpoint/demo compatibility.
+MINI_TURBO_EFFECT = 0x100
+
+
 class MK64Env(gym.vector.VectorEnv):
     """
     A Gymnasium Environment that acts as a server
@@ -51,6 +56,14 @@ class MK64Env(gym.vector.VectorEnv):
     # Action dimensions: [throttle, steering, drift, item]
     ACTION_DIMS = [3, 5, 2, 2]
     NUM_ACTION_BYTES = len(ACTION_DIMS)  # 4 bytes sent to Lua
+
+    # Reward weights (see the README reward section)
+    PROGRESS_REWARD = 0.5            # Per path point, signed
+    TIME_PENALTY_PER_SECOND = 3.75   # -0.25 per step at frame_skip=4 (60 Hz)
+    WALL_PENALTY = 1.0               # Per detected wall hit
+    FINISH_REWARD = 100.0
+    STUCK_PENALTY = 20.0
+    REWARD_COMPONENTS = ("progress", "time", "wall", "finish", "stuck")
 
     def __init__(self, num_envs, host, port, frame_skip=4, stack_size=8, emulator_manager=None):
         # Define how many frames to "stack" for temporal awareness
@@ -110,7 +123,10 @@ class MK64Env(gym.vector.VectorEnv):
 
         # Storage for calculating rewards
         self.last_state_dicts = [{} for _ in range(num_envs)]
-        self.episode_rewards = np.zeros(num_envs, dtype=np.float32)
+        self.episode_rewards = np.zeros(num_envs, dtype=np.float64)
+        self.episode_reward_components = {
+            name: np.zeros(num_envs, dtype=np.float64) for name in self.REWARD_COMPONENTS
+        }
         self.episode_lengths = np.zeros(num_envs, dtype=np.int32)
 
         # Per-episode metric trackers
@@ -121,9 +137,6 @@ class MK64Env(gym.vector.VectorEnv):
         # Derived feature trackers (per-env, persistent across steps)
         self.drift_counters = np.zeros(num_envs, dtype=np.float32)
         self.last_angles = np.zeros(num_envs, dtype=np.float32)
-
-        # Reward shaping trackers (per-env)
-        self.was_drifting = np.zeros(num_envs, dtype=np.bool_)
 
         # Per-episode strategic metric trackers
         self.episode_drift_boosts = np.zeros(num_envs, dtype=np.int32)
@@ -156,12 +169,16 @@ class MK64Env(gym.vector.VectorEnv):
             "final_lap": state.get("lap"),
             "avg_speed": float(self.episode_speed_sum[index]) / length if length else None,
             "wall_hits": int(self.episode_wall_hits[index]),
-            # Preserve the existing raw path-delta metric; this is not lap-unwrapped distance.
+            # Path points per step; the progress counter is cumulative across laps.
             "avg_progress_per_step": (state.get("progress", 0) - float(self.episode_progress_start[index])) / length if length else None,
             "stuck_termination": outcome == "stuck",
             "drift_boosts": int(self.episode_drift_boosts[index]),
             "mushrooms_used": int(self.episode_mushrooms_used[index]),
             "mushrooms_wasted": int(self.episode_mushrooms_wasted[index]),
+            # Snapshot before reset_at zeroes the totals; these sum to "r".
+            "reward_components": {
+                name: float(totals[index]) for name, totals in self.episode_reward_components.items()
+            },
         }
         if outcome == "completed":
             episode["race_time"] = length * self.frame_skip / 60.0
@@ -229,57 +246,41 @@ class MK64Env(gym.vector.VectorEnv):
         return preprocess_state(state_bytes, self.drift_counters, self.last_angles,
                                 env_index, old_wall_values)
 
-    def _calculate_reward(self, env_index: int, old_state: Dict, new_state: Dict) -> Tuple[float, bool, bool]:
+    def _calculate_reward(self, old_state: Dict, new_state: Dict) -> Tuple[Dict[str, float], bool]:
         """
-        Calculates the reward based on the change in state.
+        Calculates this step's reward components and whether the race is finished.
+        The stuck penalty is added by step(), which owns stuck detection.
         """
-        # Small penalty for existing
-        reward = -0.1
+        # Signed progress. The counter is cumulative across laps, so a finished race always
+        # earns the same total; finishing sooner is what the time penalty rewards.
+        progress_delta = new_state["progress"] - old_state["progress"] if old_state else 0
 
-        # Keep track of if the agent has been terminated or if the race is over
-        terminated = False
-        is_finished_race = False
+        is_finished_race = new_state["lap"] >= 3
 
+        components = {
+            "progress": self.PROGRESS_REWARD * progress_delta,
+            # Charged per simulated second, so returns are comparable across frame skips
+            "time": -self.TIME_PENALTY_PER_SECOND * self.frame_skip / 60.0,
+            "wall": -self.WALL_PENALTY if new_state["wall_hit"] > 0.5 else 0.0,
+            "finish": self.FINISH_REWARD if is_finished_race else 0.0,
+            "stuck": 0.0,
+        }
+        return components, is_finished_race
+
+    def _track_strategy_metrics(self, env_index: int, old_state: Dict, new_state: Dict):
+        """
+        Counts mini-turbos and mushroom usage for logging. These do not affect the reward.
+        """
         if not old_state:
-            # No old state to compare to (first frame after reset)
-            return reward, terminated, is_finished_race
+            return
 
-        # Reward for forward progress, punish equivalently for negative progress
-        progress_delta = new_state["progress"] - old_state["progress"]
-        reward += progress_delta * 0.5
+        # Mini-turbo activations (rising edge of the effect bit). A boost that is
+        # already active in the reset state is not counted.
+        mini_turbo_now = new_state["mushroom_boost_raw"] & MINI_TURBO_EFFECT
+        mini_turbo_before = old_state["mushroom_boost_raw"] & MINI_TURBO_EFFECT
+        if mini_turbo_now and not mini_turbo_before:
+            self.episode_drift_boosts[env_index] += 1
 
-        # Reward for speed (Between 0 and 80)
-        speed = new_state["speed"]
-
-        if speed > 80:
-            reward += (speed / 80.0) * 0.5
-
-            # Punishment for hitting a wall at full speed
-            if new_state["wall_hit"] > 0.5:
-                reward -= 5.0
-
-        else:
-            reward += (speed / 80.0) * 0.5
-
-            # Punishment for hitting a wall at full speed
-            if new_state["wall_hit"] > 0.5:
-                reward -= 2.0
-
-        # Drift Boost Reward
-        currently_drifting = new_state["drift_state"] != 0
-        was_drifting = self.was_drifting[env_index]
-
-        if was_drifting and not currently_drifting:
-            # Drift just ended — check if we got a boost
-            if new_state["mushroom_boost_raw"] == 8192:
-                reward += 5.0  # Successful drift boost
-                self.episode_drift_boosts[env_index] += 1
-            else:
-                reward -= 0.5  # Released drift too early or hit wall
-
-        self.was_drifting[env_index] = currently_drifting
-
-        # Mushroom Timing Reward
         old_mushroom_count = old_state.get("mushrooms", 0)
         new_mushroom_count = new_state["mushrooms"]
 
@@ -287,23 +288,14 @@ class MK64Env(gym.vector.VectorEnv):
             # A mushroom was used
             self.episode_mushrooms_used[env_index] += 1
 
-            if speed > 50 and abs(new_state["track_center_dist"]) < 0.5:
-                reward += 3.0  # Good timing: fast, on a straight
-            elif abs(new_state.get("angular_velocity", 0)) > 0.15:
-                reward -= 1.0  # Used mid-turn
+            # Used mid-turn instead of fast on a straight
+            good_timing = new_state["speed"] > 50 and abs(new_state["track_center_dist"]) < 0.5
+            if not good_timing and abs(new_state.get("angular_velocity", 0)) > 0.15:
                 self.episode_mushrooms_wasted[env_index] += 1
 
+            # Hit a wall immediately
             if new_state["wall_hit"] > 0.5:
-                reward -= 3.0  # Wasted mushroom (hit wall immediately)
                 self.episode_mushrooms_wasted[env_index] += 1
-
-        # Check for termination (finished race)
-        if new_state["lap"] >= 3:
-            reward += 100.0  # Big bonus for finishing!
-            terminated = True
-            is_finished_race = True
-
-        return float(reward), terminated, is_finished_race
 
     def reset_at(self, index: int, *, recover=True) -> Tuple[np.ndarray, Dict]:
         """
@@ -332,6 +324,8 @@ class MK64Env(gym.vector.VectorEnv):
 
             self.last_state_dicts[index] = state_dict
             self.episode_rewards[index] = 0.0
+            for totals in self.episode_reward_components.values():
+                totals[index] = 0.0
             self.episode_lengths[index] = 0
             self.stuck_counter[index] = 0
             self.episode_speed_sum[index] = 0.0
@@ -339,7 +333,6 @@ class MK64Env(gym.vector.VectorEnv):
             self.episode_progress_start[index] = state_dict.get("progress", 0.0)
             self.drift_counters[index] = 0.0
             self.last_angles[index] = 0.0
-            self.was_drifting[index] = False
             self.episode_drift_boosts[index] = 0
             self.episode_mushrooms_used[index] = 0
             self.episode_mushrooms_wasted[index] = 0
@@ -435,15 +428,15 @@ class MK64Env(gym.vector.VectorEnv):
             # Create the flat vector for the network
             stacked_obs = self.obs_stacks[i].flatten()
 
-            reward, terminated, is_finished_race = self._calculate_reward(i, old_state, new_state)
+            reward_components, is_finished_race = self._calculate_reward(old_state, new_state)
+            self._track_strategy_metrics(i, old_state, new_state)
+            terminated = is_finished_race
             truncated = False # Might add a time limit, for now the stuck check seems to work fine.
 
             # Check if player is stuck
             if old_state:
-                # Check progress, accounting for lap crossovers
+                # Progress is cumulative across laps, so a lap change needs no adjustment
                 progress_delta = new_state["progress"] - old_state["progress"]
-                if new_state["lap"] > old_state["lap"]:
-                    progress_delta += 1000  # Made positive progress
 
                 if progress_delta < 0.1:  # Not making meaningful progress
                     self.stuck_counter[i] += 1
@@ -453,9 +446,13 @@ class MK64Env(gym.vector.VectorEnv):
             # End after 61 non-progress steps; simulated duration depends on frame_skip.
             if self.stuck_counter[i] > 60 and not is_finished_race:
                 terminated = True  # End the episode
-                reward -= 20.0  # Apply a large penalty for being stuck
+                reward_components["stuck"] = -self.STUCK_PENALTY
                 self.stuck_counter[i] = 0  # Reset counter for next episode
                 is_finished_race = False
+
+            reward = float(sum(reward_components.values()))
+            for name, value in reward_components.items():
+                self.episode_reward_components[name][i] += value
 
             # Update episode trackers
             self.last_state_dicts[i] = new_state

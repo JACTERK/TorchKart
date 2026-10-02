@@ -161,6 +161,9 @@ def _log_episode(writer, ep_info, env_index, global_step):
 
     writer.add_scalar("charts/episodic_return", ep_reward, global_step)
     writer.add_scalar("charts/episodic_length", ep_len, global_step)
+    # Reward components sum to the episodic return
+    for name, value in ep_info.get("reward_components", {}).items():
+        writer.add_scalar(f"rewards/{name}", value, global_step)
     if ep_final_lap is not None:
         writer.add_scalar("charts/final_lap", ep_final_lap, global_step)
 

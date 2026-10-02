@@ -17,9 +17,45 @@ See [`docs/mk64_interface.md`](docs/mk64_interface.md) for full details on the p
 
 ### `src/environment.py` / `MK64Env`
 
-A custom [Gymnasium](https://github.com/Farama-Foundation/Gymnasium) vectorized environment for Mario Kart 64. It handles parsing and pre-processing raw memory bytes into 14 normalized observation features, computing shaped rewards (progress, speed, wall hits, drift boosts, mushroom usage), frame skipping to reduce network traffic, frame stacking for temporal context, stuck detection, and automatic crash recovery via `EmulatorManager`.
+A custom [Gymnasium](https://github.com/Farama-Foundation/Gymnasium) vectorized environment for Mario Kart 64. It handles parsing and pre-processing raw memory bytes into 14 normalized observation features, computing a race-time reward (track progress, elapsed time, wall hits, finishing, and getting stuck), frame skipping to reduce network traffic, frame stacking for temporal context, stuck detection, and automatic crash recovery via `EmulatorManager`.
 
 The action space is `MultiDiscrete([3, 5, 2, 2])` for `[throttle, steering, drift, item]`.
+
+#### Reward
+
+The reward is designed so that finishing the race sooner always earns a higher return:
+
+```text
+reward = 0.5 * (new_progress - old_progress)   # path points; negative when driving backwards
+         - 3.75 * frame_skip / 60              # 3.75 per simulated second (0.25 per step at frame_skip 4)
+         - 1.0 * wall_hit                      # each detected wall collision
+         + 100 * finished                      # crossing the line to end lap 3
+         - 20 * stuck                          # 61 consecutive steps without forward progress
+```
+
+The progress counter is cumulative across laps, so every completed race earns the
+same progress total: about 945 on Luigi Raceway, whose three laps span roughly
+1,890 path points. A completed race therefore returns about
+`1045 - 3.75 * race_seconds`, minus wall hits, and every second saved adds 3.75.
+Finishing takes precedence over the stuck penalty on the same step. The weights are
+class constants on `MK64Env`.
+
+Speed, drifting, and items earn no direct reward; they pay off only through the
+progress they produce. The previous reward also paid for speed on every step, which
+tracked distance driven rather than race time and held completed races near a
+return of 1,700 however quickly they finished. Its drift bonus tested the mushroom
+bit instead of the mini-turbo bit, so it penalized nearly every drift.
+
+TensorBoard logs each episode's components under `rewards/progress`,
+`rewards/time`, `rewards/wall`, `rewards/finish`, and `rewards/stuck`; they sum to
+`charts/episodic_return`. `charts/drift_boosts` counts mini-turbo activations
+(effects bit `0x100`), and the mushroom charts remain diagnostics.
+
+Returns from different reward versions are not comparable. Compare runs by
+completion rate and `charts/completed_race_time` with matched seeds and training
+budgets. Start new training runs from scratch rather than resuming checkpoints
+trained on the old reward: their value function expects the old return scale, and
+the old drift penalty discouraged drifting.
 
 
 ### `src/agent.py` / `ActorCriticMLP` & `ActorCriticTransformer`
@@ -364,9 +400,12 @@ the failure, and resets forced on other emulators receive `recovery_reset` recor
 `episode_steps * frame_skip / 60`. It measures simulated time from the saved state,
 not Mario Kart's in-game timer. `wall_duration_seconds` includes elapsed real time
 between the first action and the attempt ending, including training pauses.
-`avg_progress_per_step` preserves the existing raw path-delta metric and is not
-lap-unwrapped distance. Speed, drift, and mushroom metrics retain the environment's
-existing units and heuristics. Unknown averages from zero-observation crashes are
+`avg_progress_per_step` is path points advanced per step; the progress counter is
+cumulative across laps. `drift_boosts` counts mini-turbo activations (rows written
+before the reward rework counted drift releases during a mushroom boost instead).
+Speed and mushroom metrics retain the environment's existing units and heuristics.
+The `reward` column stores the episode total; the per-component breakdown is only
+logged to TensorBoard. Unknown averages from zero-observation crashes are
 NULL. Nonfinite numerical diagnostics are also stored as NULL.
 
 PPO loss/entropy/KL/clip/gradient metrics reflect the **last minibatch**, matching

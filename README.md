@@ -139,6 +139,8 @@ python main.py --num-envs=20 --load-checkpoint=runs/<experiment>/checkpoint_upda
 ```
 
 This restores agent weights, optimizer state, the update counter, and global step.
+See [Learning-Rate Schedules](#learning-rate-schedules) for how each schedule sets
+the learning rate after resuming.
 
 ### Setting the Random Seed
 
@@ -149,6 +151,44 @@ python main.py --seed 42
 ```
 
 The default is `0`; accepted values range from `0` through `4294967295`. The seed is recorded in TensorBoard's hyperparameters. It controls model initialization, policy sampling, and NumPy shuffling, but does not seed Mario Kart's internal RNG or restore the RNG state of a resumed checkpoint.
+
+### Learning-Rate Schedules
+
+`--lr-schedule` controls how the learning rate changes during training:
+
+| Schedule | Behavior |
+| --- | --- |
+| `linear` | Default. Decays from `--learning-rate` to 0 over `--total-timesteps`. |
+| `constant` | Uses `--learning-rate` for every update. |
+| `adaptive` | Adjusts the rate after each update to keep the policy change near `--desired-kl`. |
+
+```bash
+python main.py --num-envs=20 --total-timesteps=250000000 --lr-schedule adaptive --desired-kl 0.01
+```
+
+The linear rate at a given update depends on the budget, so resuming with a
+different `--total-timesteps` changes it. The constant rate replaces any rate
+stored in a loaded optimizer state, such as the `1e-3` saved by pretraining.
+
+The adaptive schedule averages the approximate KL divergence over each update's
+final epoch. If that average is above twice `--desired-kl` (default `0.01`), the
+rate is divided by 1.5; if below half, multiplied by 1.5. The rate stays between `--min-lr`
+(default `1e-6`) and `--max-lr` (default `1e-3`), which must bracket
+`--learning-rate`. Each new rate applies from the next update, so
+`charts/learning_rate` and the database's `learning_rate` show the rate each
+update used. The rate changes once per update rather than per minibatch because
+the defaults take 1,280 optimizer steps per update (128 minibatches × 10 epochs).
+
+Adaptive checkpoints store the next update's rate as `adaptive_lr`. Resuming with
+`--lr-schedule adaptive` continues from it, within the current bounds; pretrained,
+older, and linear or constant checkpoints start at `--learning-rate`.
+
+TensorBoard logs the averaged KL as `losses/update_kl` for every schedule, while
+`losses/approx_kl` and the database's KL column still report the last minibatch.
+Set `--desired-kl` near the values of runs that learned well: a much lower target
+lowers the rate and slows learning. When fine-tuning a pretrained checkpoint, start
+low (for example, `--learning-rate 5e-5`) and let the schedule raise it. If the
+rate stays at `--max-lr` while the `entropy/*` charts collapse, lower `--max-lr`.
 
 ### Repeating Training Runs
 

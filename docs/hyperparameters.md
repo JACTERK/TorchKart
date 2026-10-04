@@ -11,15 +11,19 @@ python main.py --num-envs=20 --total-timesteps=250000000 ...
 
 ## PPO Core Hyperparameters
 
-| Parameter       | Default | What it does                                                                             | Impact on Agent                                                                                                    |
-|-----------------|---------|------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
-| `learning-rate` | `2.5e4` | The step size for the Adam optimizer                                                     | Agent changes behaviour fast but might have difficulty stabilizing (shows in jittery steering)                     |
-| `gamma`         | `0.99`  | Discount factor: How much the agent cares about immediate vs future rewards              | At the default 0.99, the agent heavily cares about long term rewards (finishing lap)                               |
-| `gae-lambda`    | `0.95`  | Generalized Advantage Estimation: Balances bias vs variance when calculating advantage   | Lowering it reduces variance but introduces bias. Leave at 0.95.                                                   |
-| `clip-coef`     | `0.2`   | Surrogate clipping: Prevents the new policy from being too different from the old one.   | Prevents 'catastrophic forgetting', where the policy collapses if a fatal error is made by one of the agents.      |
-| `ent-coef`      | `0.01`  | Entropy Coefficient: How much to reward 'randomness' or exploration                      | This percentage of actions the kart drives erratically to try new things.                                          |
-| `vf-coef`       | `0.5`   | Value Function Coefficient: The weight of the critic's loss compared to the actor's loss | Balances how much the network focuses on predicting the score vs choosing the action.                              |
-| `max-grad-norm` | `0.5`   | Gradient Clipping: Caps the gradient size during backpropagation                         | Stability safety net. Prevents the 'exploding gradient' problem where a single bad update breaks the whole network |
+| Parameter       | Default  | What it does                                                                                             | Impact on Agent                                                                                                    |
+|-----------------|----------|----------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
+| `learning-rate` | `2.5e-4` | The step size for the Adam optimizer (the starting rate for `adaptive`)                                  | Agent changes behaviour fast but might have difficulty stabilizing (shows in jittery steering)                     |
+| `lr-schedule`   | `linear` | `linear` decays to 0 over training, `constant` never changes, `adaptive` tracks `desired-kl`             | Linear settles the driving as the budget runs out; adaptive keeps each update's change about the same size         |
+| `desired-kl`    | `0.01`   | Adaptive only: target policy change (KL) per update; the rate shrinks or grows 1.5x outside 0.5-2x of it | Higher lets the driving change faster per update; lower is steadier but slower. Calibrate from `losses/update_kl`  |
+| `min-lr`        | `1e-6`   | Adaptive only: lowest learning rate (at most `learning-rate`)                                            | Floor that keeps the agent learning after a run of large updates                                                   |
+| `max-lr`        | `1e-3`   | Adaptive only: highest learning rate (at least `learning-rate`)                                          | The rate tends to climb as driving becomes more certain; lower this if entropy collapses at the cap                |
+| `gamma`         | `0.99`   | Discount factor: How much the agent cares about immediate vs future rewards                              | At the default 0.99, the agent heavily cares about long term rewards (finishing lap)                               |
+| `gae-lambda`    | `0.95`   | Generalized Advantage Estimation: Balances bias vs variance when calculating advantage                   | Lowering it reduces variance but introduces bias. Leave at 0.95.                                                   |
+| `clip-coef`     | `0.2`    | Surrogate clipping: Prevents the new policy from being too different from the old one.                   | Prevents 'catastrophic forgetting', where the policy collapses if a fatal error is made by one of the agents.      |
+| `ent-coef`      | `0.01`   | Entropy Coefficient: How much to reward 'randomness' or exploration                                      | This percentage of actions the kart drives erratically to try new things.                                          |
+| `vf-coef`       | `0.5`    | Value Function Coefficient: The weight of the critic's loss compared to the actor's loss                 | Balances how much the network focuses on predicting the score vs choosing the action.                              |
+| `max-grad-norm` | `0.5`    | Gradient Clipping: Caps the gradient size during backpropagation                                         | Stability safety net. Prevents the 'exploding gradient' problem where a single bad update breaks the whole network |
 
 
 ## Rollout and Training Loop

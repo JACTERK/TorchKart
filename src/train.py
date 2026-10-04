@@ -203,8 +203,18 @@ def _evaluate(envs, agent, device, writer, logger):
         _record_races(envs, writer, logger)
 
 
+def _adapt_learning_rate(lr, kl, desired_kl, min_lr, max_lr):
+    """Nudge the learning rate so each update moves the policy by about desired_kl."""
+    if kl > 2.0 * desired_kl:
+        return max(min_lr, lr / 1.5)
+    if kl < desired_kl / 2.0:
+        return min(max_lr, lr * 1.5)
+    return lr
+
+
 def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
+    adaptive_lr = args.learning_rate
 
     # --- Setup Storage ---
     # This buffer will store the rollouts
@@ -229,6 +239,9 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
         start_update = checkpoint['update'] + 1
         global_step = checkpoint['global_step']
         print(f"Resuming from update {start_update} (global_step {global_step})")
+        # Continue an adaptive schedule; other checkpoints (including BC) start at --learning-rate
+        if args.lr_schedule == "adaptive" and "adaptive_lr" in checkpoint:
+            adaptive_lr = min(args.max_lr, max(args.min_lr, checkpoint["adaptive_lr"]))
 
     initial_global_step = global_step
     logger.progress(global_step, start_update - 1)
@@ -247,9 +260,14 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
 
         print(f"\n--- Update {update}/{num_updates} ---")
 
-        # Linear LR annealing: decay from initial LR to 0 over training
-        frac = 1.0 - (update - 1) / num_updates
-        lr_now = frac * args.learning_rate
+        if args.lr_schedule == "linear":
+            # Linear LR annealing: decay from initial LR to 0 over training
+            lr_now = (1.0 - (update - 1) / num_updates) * args.learning_rate
+        elif args.lr_schedule == "adaptive":
+            lr_now = adaptive_lr
+        else:
+            # Set explicitly: a loaded optimizer state carries the checkpoint's LR
+            lr_now = args.learning_rate
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr_now
 
@@ -314,6 +332,7 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
         for epoch in pbar_update:
             # Use a random selection of data to optimize on
             b_inds = np.random.permutation(args.batch_size)
+            epoch_kls = []
             for start in range(0, args.batch_size, args.minibatch_size):
                 end = start + args.minibatch_size
                 mb_inds = b_inds[start:end]
@@ -329,6 +348,7 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
 
                 with torch.no_grad():
                     approx_kl = ((ratio - 1) - logratio).mean()
+                    epoch_kls.append(approx_kl)
                     # Track clip fraction
                     clipfracs = ((ratio - 1.0).abs() > args.clip_coef).float().mean()
 
@@ -367,6 +387,12 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
                 grad_norm = nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
                 optimizer.step()
 
+        # Mean KL over the final epoch: how far this update moved the policy from the rollout policy
+        update_kl = torch.stack(epoch_kls).mean().item()
+        if args.lr_schedule == "adaptive":
+            # Takes effect next update, so the logged LR is the one this update used
+            adaptive_lr = _adapt_learning_rate(adaptive_lr, update_kl, args.desired_kl, args.min_lr, args.max_lr)
+
         # --- Log Metrics ---
         elapsed = max(time.monotonic() - start_time, 1e-9)
         sps = int((global_step - initial_global_step) / elapsed)
@@ -381,6 +407,7 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
         writer.add_scalar("losses/policy_loss", pg_loss.item(), global_step)
         writer.add_scalar("losses/entropy", entropy_loss.item(), global_step)
         writer.add_scalar("losses/approx_kl", approx_kl.item(), global_step)
+        writer.add_scalar("losses/update_kl", update_kl, global_step)
 
         # Policy health metrics
         writer.add_scalar("losses/clipfrac", clipfracs.item(), global_step)
@@ -404,13 +431,17 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
             # Ensure the directory exists (SummaryWriter usually makes it, but good to be safe)
             os.makedirs(run_dir, exist_ok=True)
 
-            torch.save({
+            checkpoint_data = {
                 'update': update,
                 'global_step': global_step,
                 'agent_state_dict': agent.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'run_id': str(logger.run_id),
-            }, checkpoint_path)
+            }
+            if args.lr_schedule == "adaptive":
+                # The LR for the next update, so a resumed run continues the schedule
+                checkpoint_data['adaptive_lr'] = adaptive_lr
+            torch.save(checkpoint_data, checkpoint_path)
             print(f"Checkpoint saved to {checkpoint_path}")
 
         logger.record_update({

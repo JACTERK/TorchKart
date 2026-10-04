@@ -27,7 +27,16 @@ def build_parser(*, include_eval=True):
 
     # PPO Hyperparameters
     parser.add_argument("--learning-rate", type=float, default=2.5e-4,
-                        help="The learning rate of the optimizer.")
+                        help="The learning rate of the optimizer (the starting rate for the adaptive schedule).")
+    parser.add_argument("--lr-schedule", choices=("linear", "constant", "adaptive"), default="linear",
+                        help="Learning-rate schedule: linear decay to 0 over training, constant, "
+                             "or KL-adaptive (default: linear).")
+    parser.add_argument("--desired-kl", type=float, default=0.01,
+                        help="Target policy change (KL) per update for --lr-schedule adaptive.")
+    parser.add_argument("--min-lr", type=float, default=1e-6,
+                        help="Lowest learning rate for --lr-schedule adaptive.")
+    parser.add_argument("--max-lr", type=float, default=1e-3,
+                        help="Highest learning rate for --lr-schedule adaptive.")
     parser.add_argument("--num-steps", type=int, default=2048,
                         help="Number of steps to run in each environment per policy rollout.")
     parser.add_argument("--gamma", type=float, default=0.99,
@@ -88,6 +97,11 @@ def validate_args(parser, args):
     else:
         args.batch_size = int(args.num_envs * args.num_steps)
         args.minibatch_size = int(args.batch_size // args.num_minibatches)
+        if args.lr_schedule == "adaptive":
+            if not args.desired_kl > 0:
+                parser.error("--desired-kl must be positive")
+            if not 0 < args.min_lr <= args.learning_rate <= args.max_lr:
+                parser.error("--lr-schedule adaptive requires 0 < --min-lr <= --learning-rate <= --max-lr")
     return args
 
 

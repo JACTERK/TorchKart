@@ -121,6 +121,25 @@ class ArgumentTests(unittest.TestCase):
                     parse("--seed", seed)
                 self.assertEqual(error.exception.code, 2)
 
+    def test_learning_rate_schedule_defaults_and_validation(self):
+        defaults = parse()
+        self.assertEqual((defaults.lr_schedule, defaults.desired_kl), ("linear", 0.01))
+        # The adaptive bounds do not constrain the other schedules.
+        self.assertEqual(parse("--learning-rate", "0.01").learning_rate, 0.01)
+        self.assertEqual(parse("--lr-schedule", "adaptive", "--desired-kl", "0.02").desired_kl, 0.02)
+        for flags in (
+            ("--lr-schedule", "cosine"),
+            ("--lr-schedule", "adaptive", "--desired-kl", "0"),
+            ("--lr-schedule", "adaptive", "--desired-kl", "nan"),
+            ("--lr-schedule", "adaptive", "--min-lr", "0"),
+            ("--lr-schedule", "adaptive", "--learning-rate", "0.01"),
+            ("--lr-schedule", "adaptive", "--min-lr", "1e-3", "--max-lr", "1e-4"),
+        ):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    parse(*flags)
+                self.assertEqual(error.exception.code, 2)
+
     def test_eval_requires_checkpoint_file(self):
         with tempfile.TemporaryDirectory() as directory:
             for flags, message in (
@@ -138,9 +157,27 @@ class ArgumentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "agent.pth"
             checkpoint.touch()
-            args = parse("--eval", "--load-checkpoint", str(checkpoint), "--num-minibatches", "0")
+            args = parse("--eval", "--load-checkpoint", str(checkpoint), "--num-minibatches", "0",
+                         "--lr-schedule", "adaptive", "--desired-kl", "0")
             self.assertTrue(args.eval)
             self.assertEqual(args.load_checkpoint, str(checkpoint))
+
+
+class AdaptiveLearningRateTests(unittest.TestCase):
+    def test_learning_rate_follows_policy_change(self):
+        adapt = train._adapt_learning_rate
+        for kl, expected in (
+            (0.03, 1e-4 / 1.5),   # Policy moved too far: slow down
+            (0.001, 1e-4 * 1.5),  # Policy barely moved: speed up
+            (0.01, 1e-4),
+            (0.02, 1e-4),         # Band edges hold
+            (0.005, 1e-4),
+            (float("nan"), 1e-4),
+        ):
+            with self.subTest(kl=kl):
+                self.assertEqual(adapt(1e-4, kl, 0.01, 1e-6, 1e-3), expected)
+        self.assertEqual(adapt(1.2e-6, 0.03, 0.01, 1e-6, 1e-3), 1e-6)
+        self.assertEqual(adapt(9e-4, 0.001, 0.01, 1e-6, 1e-3), 1e-3)
 
 
 class PolicyTests(unittest.TestCase):
@@ -399,6 +436,54 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(state["step"].item(), first_checkpoint["optimizer_state_dict"]["state"][key]["step"].item() + 1)
         self.assertIn("Resuming from update 2 (global_step 4)", self.output.getvalue())
         self.assert_cleaned_up()
+
+    def logged_learning_rates(self):
+        return [entry.args[0]["learning_rate"] for entry in self.logger.record_update.call_args_list]
+
+    def logged_scalars(self, tag):
+        return [entry.args[1] for entry in self.writer.add_scalar.call_args_list if entry.args[0] == tag]
+
+    def test_fixed_learning_rate_schedules(self):
+        for schedule, expected in (("linear", [0.001, 0.0005]), ("constant", [0.001, 0.001])):
+            with self.subTest(schedule=schedule):
+                self.env = FakeEnv(max_steps=None)
+                self.logger.record_update.reset_mock()
+                self.run_main("--total-timesteps", "8", "--learning-rate", "0.001", "--lr-schedule", schedule)
+                self.assertEqual(self.logged_learning_rates(), expected)
+                self.assertNotIn("adaptive_lr", self.save.call_args.args[0])
+
+    def test_adaptive_schedule_adjusts_between_updates(self):
+        self.env = FakeEnv(max_steps=None)
+        with patch.object(train, "_adapt_learning_rate", return_value=4e-4) as adapt:
+            self.run_main("--total-timesteps", "8", "--learning-rate", "0.001", "--lr-schedule", "adaptive",
+                          "--update-epochs", "2")
+        # Each update uses the rate chosen after the previous one.
+        self.assertEqual(self.logged_learning_rates(), [0.001, 4e-4])
+        update_kls = self.logged_scalars("losses/update_kl")
+        self.assertEqual(adapt.call_args_list, [call(0.001, update_kls[0], 0.01, 1e-6, 1e-3),
+                                                call(4e-4, update_kls[1], 0.01, 1e-6, 1e-3)])
+        # With one minibatch per epoch, the final-epoch mean is the last minibatch's KL, not an all-epoch mean.
+        self.assertEqual(update_kls, self.logged_scalars("losses/approx_kl"))
+        self.assertTrue(all(kl > 0 for kl in update_kls))
+        self.assertEqual(self.save.call_args.args[0]["adaptive_lr"], 4e-4)
+
+    def test_resumed_learning_rate(self):
+        agent = ActorCriticMLP(self.env)
+        # Matches a behavioral cloning checkpoint, whose optimizer state carries lr=1e-3.
+        pretrained = {"update": 0, "global_step": 0, "agent_state_dict": agent.state_dict(),
+                      "optimizer_state_dict": torch.optim.Adam(agent.parameters(), lr=1e-3).state_dict()}
+        for schedule, saved, expected in (
+            ("adaptive", {"adaptive_lr": 2e-4}, 2e-4),
+            ("adaptive", {"adaptive_lr": 1.0}, 1e-3),  # Clamped to --max-lr
+            ("adaptive", {}, 5e-4),
+            ("constant", {}, 5e-4),
+        ):
+            with self.subTest(schedule=schedule, saved=saved):
+                self.env = FakeEnv()
+                self.logger.record_update.reset_mock()
+                path = self.checkpoint({**pretrained, **saved})
+                self.run_main("--load-checkpoint", path, "--learning-rate", "5e-4", "--lr-schedule", schedule)
+                self.assertEqual(self.logged_learning_rates(), [expected])
 
 
 class EnvironmentCleanupTests(unittest.TestCase):

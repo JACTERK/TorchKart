@@ -14,6 +14,8 @@
 - CLI validation rejects invalid seeds and missing evaluation checkpoints. Incompatible checkpoints report the architecture settings to check.
 - Usage documentation and 16 automated tests covering seeding, action selection, evaluation, cleanup, and training checkpoint resume.
 - Per-episode reward components are logged to TensorBoard under `rewards/*` and sum to the episodic return.
+- `--lr-schedule` selects a `linear` (default, unchanged), `constant`, or KL-adaptive (`adaptive`) learning rate. The adaptive schedule multiplies or divides the rate by 1.5 between updates to keep the policy change near `--desired-kl`, stays within `--min-lr` and `--max-lr`, and saves its rate in checkpoints as `adaptive_lr` so resumed runs continue from it.
+- `losses/update_kl` logs the mean approximate KL over each update's final epoch for every schedule.
 
 ### Fixed
 

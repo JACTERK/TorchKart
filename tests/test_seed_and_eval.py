@@ -295,6 +295,13 @@ class RuntimeTests(unittest.TestCase):
         self.writer.reset_mock()
         train._log_episode(self.writer, {"r": 1.0, "l": 1}, 0, 43)
         self.assertFalse(any(entry.args[0].startswith("rewards/") for entry in self.writer.add_scalar.call_args_list))
+        self.assertNotIn("Race:", self.output.getvalue())
+
+    def test_episode_line_names_the_race_to_replay(self):
+        race_id = uuid4()
+        train._log_episode(self.writer, {"r": 1.0, "l": 1, "final_lap": 0}, 3, 44, race_id=race_id)
+        self.assertIn(f"[Env 3] Episode Finish. Reward: 1.00, Length: 1, Final Lap: 0, Race: {race_id}",
+                      self.output.getvalue())
 
     def test_seed_applied_before_initialization(self):
         for flags in ((), ("--seed", "0"), ("--seed", "42"), ("--seed", "42")):
@@ -412,6 +419,8 @@ class RuntimeTests(unittest.TestCase):
         recorded = [race for entry in self.logger.record_races.call_args_list for race in entry.args[0]]
         self.assertEqual(len(recorded), 4)
         self.assertEqual({race["environment_index"] for race in recorded}, {0, 1})
+        for race in recorded:
+            self.assertIn(f"Race: {race['id']}", self.output.getvalue())
         self.logger.record_update.assert_called_once()
         self.logger.finish.assert_called_once_with("completed")
         self.assertTrue(first_checkpoint["optimizer_state_dict"]["state"])

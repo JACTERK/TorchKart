@@ -358,8 +358,9 @@ Database migrations applied.
 ```
 
 This connects through the configured host port using Python's credentials and
-applies pending SQL files in `migrations/`. It creates the `runs`, `races`, and
-`training_updates` tables and tracks applied files in `schema_migrations`.
+applies pending SQL files in `migrations/`. It creates the `runs`, `races`,
+`race_inputs`, and `training_updates` tables and tracks applied files in
+`schema_migrations`.
 Migrations are transactional and safe to rerun, including after updating the
 checkout while keeping an existing Docker volume. This command does not launch
 emulators or create a training run.
@@ -411,7 +412,7 @@ explicit check above catches setup problems before any results can be missed.
 | Training starts but no results appear | Confirm logging is enabled and rerun migration in the launch terminal. Watch for database warnings; a successful training launch alone does not prove logging works. |
 
 Database warnings intentionally omit full exception messages to avoid exposing
-credentials. Records missed during an outage are not replayed. For shutdown,
+credentials. Records missed during an outage are not retried. For shutdown,
 persistent storage, and backups, see [Persistence and backups](#persistence-and-backups).
 
 ### What is stored
@@ -420,6 +421,7 @@ persistent storage, and backups, see [Persistence and backups](#persistence-and-
 | --- | --- |
 | `runs` | One UUID per invocation, resolved CLI configuration and effective observation/action sizes, seed, architecture, runtime versions/device, Git revision/dirty flag, lifecycle timestamps/status, optional error type/message, latest counters, checkpoint provenance, and optional source-run FK. |
 | `races` | One row per started attempt, with a `run_id` FK, environment/attempt number, outcome, step/update counters, duration, reward, speed, wall hits, progress, drift boosts, and mushroom usage/waste. |
+| `race_inputs` | One row per race with at least one answered step, keyed by the race id: the frame skip, the zlib-compressed 4-byte action (throttle, steering, drift, item) of every answered step, and the final 50-byte emulator state. See [Replaying a Race](#replaying-a-race). |
 | `training_updates` | One row per PPO update: learning rate, throughput, elapsed time, losses, entropy, KL, clipping, gradient norm, explained variance, head entropies, and checkpoint path when saved. |
 
 `schema_migrations` tracks applied schema versions. All timestamps use timezone-aware
@@ -435,6 +437,9 @@ attempt begins with its first action; an idle environment immediately after rese
 does not create an empty shutdown record. Crashes retain metrics collected before
 the failure, and resets forced on other emulators receive `recovery_reset` records.
 `run_end` denotes an unfinished attempt when the training budget ends normally.
+A race's inputs cover exactly its `episode_steps` answered steps: an action whose
+reply never arrived (an emulator crash) is not stored, and an attempt that ends
+before its first answered step has no `race_inputs` row.
 
 `estimated_race_time_seconds` is populated only for completed races and equals
 `episode_steps * frame_skip / 60`. It measures simulated time from the saved state,
@@ -457,9 +462,11 @@ at most every 30 seconds during stepping, as well as on race/update writes.
 
 If PostgreSQL is unavailable, logging warns and training continues. Connection and
 statement timeouts are three seconds; reconnection is attempted no more than once
-every 30 seconds. Records missed during outages are discarded, not replayed.
+every 30 seconds. Records missed during outages are discarded, not retried.
 `lost_races`/`lost_updates` count lost or unconfirmed writes and are persisted on the
-next successful write; the console also reports them at shutdown. Consequently,
+next successful write; the console also reports them at shutdown. If only a race's
+inputs cannot be saved, its `races` row is still written; the console warns once and
+reports how many races cannot be replayed at shutdown. Consequently,
 statistics from a run with logging losses are incomplete. A database outage during
 shutdown or a forcibly killed process can leave `status='running'`; check
 `last_seen_at` against your actual running processes. An idle or blocked emulator
@@ -528,6 +535,22 @@ docker compose cp ./torchkart.dump postgres:/tmp/torchkart.dump
 docker compose exec postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner /tmp/torchkart.dump'
 ```
 
+`race_inputs` grows about as fast as `races`: roughly 0.1–0.6 GB per 250M-timestep run,
+depending on how quickly the policy improves, and up to about 1 GB if most attempts
+are short stuck attempts. Check its size with
+`SELECT pg_size_pretty(pg_total_relation_size('race_inputs'));`. To keep a run's
+results but drop the inputs of its unfinished races:
+
+```sql
+\set run_id 'replace-with-run-uuid'
+DELETE FROM race_inputs i USING races r
+WHERE i.race_id = r.id AND r.run_id = :'run_id'::uuid AND r.outcome <> 'completed';
+VACUUM race_inputs;
+```
+
+`VACUUM` lets PostgreSQL reuse the space; `VACUUM FULL race_inputs` returns it to the
+disk but locks the table while it runs.
+
 ### Tests
 
 Run `python -m unittest discover -s tests -v`. Emulator tests use fake sockets and
@@ -545,8 +568,110 @@ $env:TORCHKART_TEST_DATABASE_URL = 'postgresql://user:password@127.0.0.1:5432/te
 python -m unittest discover -s tests -v
 ```
 
-Per-step observations/actions, demonstration recording, and pretraining are not
-stored by this logger.
+Per-step observations, demonstration recording, and pretraining are not stored by
+this logger. Per-step actions are stored in `race_inputs` for replays.
+
+## Replaying a Race
+
+`replay_race.py` replays a logged race in BizHawk from its race id. It reads the
+race's recorded inputs from PostgreSQL and launches one emulator. It then loads the
+savestate, sends the same actions the agent sent, and checks that the race ends in
+the same emulator state. Training and evaluation record the inputs of every race
+with at least one answered step while [database logging](#postgresql-run-logging)
+is enabled. Races logged before migration `003_race_inputs.sql` cannot be replayed.
+
+Use native Windows Python with the same ROM, savestate (`SAVESTATE_PATH`), and
+BizHawk settings as the run that recorded the race. **Stop any training,
+evaluation, or demo recording first.** The emulator always connects to port 54321,
+and the replay refuses to start while one of them listens on `127.0.0.1:54321`.
+Also close any other BizHawk window still running `mk64_interface.lua`, for example
+from `launch_emulators.py` or an interrupted run: the replay drives whichever
+emulator connects first.
+
+### Finding a race id
+
+The console prints each race's id at the end of its "Episode Finish" line:
+
+```text
+  [Env 3] Episode Finish. Reward: 868.25, Length: 702, Final Lap: 3, Race: 0b0f7c4e-1d2a-4c3b-9e8f-5a6b7c8d9e0f
+```
+
+Or query a run's fastest replayable races (see [Querying results](#querying-results)
+to open a SQL prompt):
+
+```sql
+\set run_id 'replace-with-run-uuid'
+SELECT r.id, r.estimated_race_time_seconds, r.global_step
+FROM races r JOIN race_inputs i ON i.race_id = r.id
+WHERE r.run_id = :'run_id'::uuid AND r.outcome = 'completed'
+ORDER BY r.estimated_race_time_seconds
+LIMIT 10;
+```
+
+### Running a replay
+
+```powershell
+python replay_race.py <race-id>
+```
+
+| Option | Behavior |
+| --- | --- |
+| `--speed X` | Playback speed relative to real time (default `1`). `0` replays as fast as the emulator runs, which is quickest when you only need the verification result. |
+| `--rom-path`, `--bizhawk-exe`, `--lua-script` | Same defaults as `main.py`. |
+
+The replay prints the race's outcome and length, launches BizHawk, and reports each
+new lap. When the last recorded input has played, it compares the final emulator
+state with the recording, prints the result, and closes the emulator.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Verified: the replay ended in the recorded state. |
+| `3` | Diverged: the final state differs. The message lists the differing state values. |
+| `1` | The race could not be replayed: for example, it was not found or has no recorded inputs, the database is unavailable, or the port is busy. |
+| `2` | Invalid command-line arguments. |
+| `130` | Interrupted with Ctrl+C. The emulator still closes. |
+
+A divergence usually means the setup changed since the race was recorded: a
+different savestate, ROM, BizHawk version, or N64 core or core settings. Replays
+from a savestate are expected to be deterministic, but the replay checks rather
+than assumes it. Keep a copy of the savestate a run used to keep its races
+replayable. A process environment variable overrides `.env`, so you can replay
+with that copy without editing `.env`:
+
+```powershell
+$env:SAVESTATE_PATH = 'C:/path/to/TorchKart/old_start.state'
+python replay_race.py <race-id>
+Remove-Item Env:SAVESTATE_PATH
+```
+
+- Don't press keys in the replay window while it plays. BizHawk passes keyboard
+  input to the focused window, and buttons the agent doesn't control, such as
+  Start, can change the race.
+- While BizHawk is set to Unthrottled (as for training), it draws about one frame
+  per step, so playback looks like about 15 frames per second. The replay paces
+  itself, so the race still plays in real time.
+- Don't change settings in the replay window. BizHawk saves `config.ini` when it
+  closes normally, and training uses the same file.
+- If the reset times out, the replay closes BizHawk. Rerun it and watch the BizHawk
+  window during the 60-second wait for a dialog, for example about a savestate made
+  with a different N64 core or BizHawk version.
+- The busy-port check can't see a server listening on all interfaces, such as
+  training started with `--host 0.0.0.0`. Stop it before replaying.
+
+The inputs can also be analyzed in Python. Each step is 4 bytes, in action-space
+order: `throttle, steering, drift, item`.
+
+```python
+from uuid import UUID
+
+import numpy as np
+
+from src.database import DatabaseSettings, decode_actions, load_race_replay
+
+with DatabaseSettings.from_env().connect() as connection:
+    race = load_race_replay(connection, UUID("replace-with-race-uuid"))
+actions = np.frombuffer(decode_actions(race["actions"], race["episode_steps"]), np.uint8).reshape(-1, 4)
+```
 
 ## Imitation Learning Pipeline
 

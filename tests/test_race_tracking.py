@@ -66,6 +66,9 @@ class RaceTrackingTests(unittest.TestCase):
             client.recv.return_value = response
         return self.step()
 
+    def step_commands(self, client):
+        return [call.args[0] for call in client.sendall.call_args_list if call.args[0][:1] == b"S"]
+
     def assert_reward_components(self, episode):
         components = episode["reward_components"]
         self.assertEqual(set(components), set(MK64Env.REWARD_COMPONENTS))
@@ -210,6 +213,59 @@ class RaceTrackingTests(unittest.TestCase):
         self.step()
         self.assertEqual([r["attempt_number"] for r in env.drain_race_records()], [2, 2])
 
+    def test_race_records_carry_replay_inputs(self):
+        env = self.make_env(1)
+        actions = [[1, 2, 0, 0], [1, 4, 1, 0], [2, 0, 1, 1]]
+        replies = [state(progress=2), state(progress=4), state(lap=3, progress=6)]
+        # The extra state answers the reset that follows the finish.
+        self.clients[0].recv.side_effect = replies + [state()]
+        for action in actions:
+            result = env.step(np.array([action]))
+        record, = env.drain_race_records()
+        inputs = record["inputs"]
+        self.assertEqual(inputs["actions"], bytes(sum(actions, [])))
+        # Exactly the action bytes of each S command, in order
+        self.assertEqual(inputs["actions"], b"".join(command[2:] for command in self.step_commands(self.clients[0])))
+        self.assertEqual(len(inputs["actions"]), 4 * record["episode"]["l"])
+        self.assertEqual(inputs["frame_skip"], 4)
+        self.assertEqual(inputs["final_state"], replies[-1])
+        # Bulky inputs stay out of the episode summary sent to TensorBoard and info
+        self.assertNotIn("inputs", record["episode"])
+        self.assertEqual(result[4][0], {"final_info": {"episode": record["episode"]}})
+
+    def test_next_attempt_records_only_its_own_inputs(self):
+        env = self.make_env(1)
+        # A finish, the reset after it, then two steps of the next attempt
+        self.clients[0].recv.side_effect = [state(lap=3, progress=2), state(), state(progress=1), state(progress=3)]
+        for action in ([1, 0, 0, 0], [1, 3, 1, 0], [2, 1, 0, 1]):
+            env.step(np.array([action]))
+        env.finish_active_attempts("run_end")
+        first, second = env.drain_race_records()
+        self.assertEqual(first["inputs"]["actions"], bytes([1, 0, 0, 0]))
+        self.assertEqual(first["inputs"]["final_state"], state(lap=3, progress=2))
+        self.assertEqual(second["inputs"]["actions"], bytes([1, 3, 1, 0, 2, 1, 0, 1]))
+        self.assertEqual(second["inputs"]["final_state"], state(progress=3))
+
+    def test_unanswered_step_is_not_stored(self):
+        env = self.make_env(1)
+        self.clients[0].recv.side_effect = [state(progress=2), ConnectionResetError("crash")]
+        self.reconnect_peers()
+        self.step()
+        self.step()  # Sent, but the emulator crashed before replying
+        record, = env.drain_race_records()
+        self.assertEqual((record["outcome"], record["episode"]["l"]), ("emulator_error", 1))
+        self.assertEqual(record["inputs"], {"frame_skip": 4, "actions": bytes(4), "final_state": state(progress=2)})
+
+    def test_desynchronized_inputs_are_dropped(self):
+        env = self.make_env(1)
+        self.step()
+        # A buffer that disagrees with the step count would replay a different race
+        env.attempt_actions[0] += bytes(4)
+        env.finish_active_attempts("interrupted")
+        record, = env.drain_race_records()
+        self.assertIsNone(record["inputs"])
+        self.assertEqual(record["episode"]["l"], 1)
+
     def test_stuck_attempt_retains_its_metrics(self):
         env = self.make_env(1)
         for _ in range(61):
@@ -218,6 +274,7 @@ class RaceTrackingTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["outcome"], "stuck")
         self.assertEqual(records[0]["episode"]["l"], 61)
+        self.assertEqual(records[0]["inputs"]["actions"], bytes(61 * 4))
         self.assertNotIn("race_time", records[0]["episode"])
         self.assertTrue(records[0]["episode"]["stuck_termination"])
         self.assertEqual(env.episode_lengths[0], 0)
@@ -247,6 +304,10 @@ class RaceTrackingTests(unittest.TestCase):
         self.assertEqual([item["final_info"]["episode"]["l"] for item in result[4]], [1, 2, 2])
         for record in records.values():
             self.assert_reward_components(record["episode"])
+            # The crashed client's second step was never sent, so it is not stored
+            self.assertEqual(len(record["inputs"]["actions"]), 4 * record["episode"]["l"])
+        self.assertEqual(records[0]["inputs"]["final_state"], state())
+        self.assertEqual(records[1]["inputs"]["final_state"], state(lap=3, progress=10))
         self.manager.shutdown.assert_called_once()
         env.finish_active_attempts("interrupted")
         self.assertEqual(env.drain_race_records(), [])
@@ -271,6 +332,9 @@ class RaceTrackingTests(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in records], ["emulator_error", "completed"])
         self.assertEqual(records[0]["episode"]["l"], 0)
         self.assertIsNone(records[0]["episode"]["avg_speed"])
+        # Nothing to replay without an answered step
+        self.assertIsNone(records[0]["inputs"])
+        self.assertEqual(records[1]["inputs"]["actions"], bytes(4))
         for record in records:
             self.assert_reward_components(record["episode"])
 

@@ -149,6 +149,11 @@ class MK64Env(gym.vector.VectorEnv):
         self.active_attempts = [None for _ in range(num_envs)]
         self.pending_race_records = []
 
+        # Every answered action since the last reset (4 wire bytes per step), and the
+        # last state it produced. A reset followed by these actions replays the race.
+        self.attempt_actions = [bytearray() for _ in range(num_envs)]
+        self.last_state_bytes = [None for _ in range(num_envs)]
+
     def _begin_attempt(self, index):
         if self.active_attempts[index] is None:
             self.attempt_numbers[index] += 1
@@ -185,10 +190,19 @@ class MK64Env(gym.vector.VectorEnv):
         record = {key: value for key, value in active.items() if key != "monotonic_start"}
         record.update(outcome=outcome, ended_at=datetime.now(timezone.utc),
                       wall_duration_seconds=max(0.0, time.monotonic() - active["monotonic_start"]),
-                      episode=episode)
+                      episode=episode, inputs=self._replay_inputs(index, length))
         self.pending_race_records.append(record)
         self.active_attempts[index] = None
         return record
+
+    def _replay_inputs(self, index, length):
+        """Copy the attempt's inputs for the race record, or None if there is nothing to replay."""
+        actions = self.attempt_actions[index]
+        final_state = self.last_state_bytes[index]
+        # Defensive: inputs that disagree with the step count would replay a different race.
+        if not length or final_state is None or len(actions) != 4 * length:
+            return None
+        return {"frame_skip": int(self.frame_skip), "actions": bytes(actions), "final_state": final_state}
 
     def finish_active_attempts(self, outcome):
         for index in range(self.num_envs):
@@ -327,6 +341,9 @@ class MK64Env(gym.vector.VectorEnv):
             for totals in self.episode_reward_components.values():
                 totals[index] = 0.0
             self.episode_lengths[index] = 0
+            # A replay starts from this savestate load, so its inputs start here too.
+            self.attempt_actions[index] = bytearray()
+            self.last_state_bytes[index] = None
             self.stuck_counter[index] = 0
             self.episode_speed_sum[index] = 0.0
             self.episode_wall_hits[index] = 0
@@ -369,6 +386,7 @@ class MK64Env(gym.vector.VectorEnv):
 
         clients_to_reconnect = set()
         clients_to_reset = []
+        sent_actions = [None] * self.num_envs
 
         # Send action command to all clients
         for i in range(self.num_envs):
@@ -378,6 +396,7 @@ class MK64Env(gym.vector.VectorEnv):
                 action_bytes = bytes(s_actions[i].astype(np.uint8).tolist())
                 cmd = b'S' + bytes([self.frame_skip]) + action_bytes
                 self.clients[i].sendall(cmd)
+                sent_actions[i] = action_bytes
             except Exception as e:
                 print(f"Error sending step to client {i}: {e}")
                 clients_to_reconnect.add(i)
@@ -457,6 +476,9 @@ class MK64Env(gym.vector.VectorEnv):
             # Update episode trackers
             self.last_state_dicts[i] = new_state
             self.episode_rewards[i] += reward
+            # Only answered steps are replayable, matching episode_lengths.
+            self.attempt_actions[i] += sent_actions[i]
+            self.last_state_bytes[i] = state_bytes
             self.episode_lengths[i] += 1
             self.episode_speed_sum[i] += new_state.get("speed", 0.0)
             if new_state.get("wall_hit", 0.0) > 0.5:

@@ -132,7 +132,8 @@ def _record_races(envs, writer, logger):
     records = envs.drain_race_records()
     logger.record_races(records)
     for record in records:
-        _log_episode(writer, record["episode"], record["environment_index"], logger.global_step)
+        _log_episode(writer, record["episode"], record["environment_index"], logger.global_step,
+                     race_id=record.get("id"))
 
 
 @contextmanager
@@ -151,13 +152,15 @@ def _race_logging(envs, writer, logger):
         _record_races(envs, writer, logger)
 
 
-def _log_episode(writer, ep_info, env_index, global_step):
+def _log_episode(writer, ep_info, env_index, global_step, race_id=None):
     ep_reward = ep_info['r']
     ep_len = ep_info['l']
     ep_final_lap = ep_info.get("final_lap", -99)
 
+    # The race id is what replay_race.py takes
+    race = f", Race: {race_id}" if race_id is not None else ""
     print(
-        f"  [Env {env_index}] Episode Finish. Reward: {ep_reward:.2f}, Length: {ep_len}, Final Lap: {ep_final_lap}")
+        f"  [Env {env_index}] Episode Finish. Reward: {ep_reward:.2f}, Length: {ep_len}, Final Lap: {ep_final_lap}{race}")
 
     writer.add_scalar("charts/episodic_return", ep_reward, global_step)
     writer.add_scalar("charts/episodic_length", ep_len, global_step)

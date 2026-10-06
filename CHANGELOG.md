@@ -16,6 +16,9 @@
 - Per-episode reward components are logged to TensorBoard under `rewards/*` and sum to the episodic return.
 - `--lr-schedule` selects a `linear` (default, unchanged), `constant`, or KL-adaptive (`adaptive`) learning rate. The adaptive schedule multiplies or divides the rate by 1.5 between updates to keep the policy change near `--desired-kl`, stays within `--min-lr` and `--max-lr`, and saves its rate in checkpoints as `adaptive_lr` so resumed runs continue from it.
 - `losses/update_kl` logs the mean approximate KL over each update's final epoch for every schedule.
+- Every logged race with at least one answered step stores its controller inputs in a new `race_inputs` table: the zlib-compressed 4-byte action of each answered step, the frame skip, and the final emulator state. Apply migration `003_race_inputs.sql` with `python -m src.database migrate`. If only a race's inputs cannot be saved, its results are still logged.
+- `python replay_race.py <race-id>` replays a logged race in one BizHawk emulator at real-time speed (`--speed` changes it). It checks that the race ends in the recorded state, then closes the emulator. It refuses to start while training, evaluation or demo recording listens on `127.0.0.1:54321` (the default `--host`), so run it between training runs.
+- The console's "Episode Finish" line ends with the race id to pass to `replay_race.py`.
 
 ### Fixed
 

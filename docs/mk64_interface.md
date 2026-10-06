@@ -13,7 +13,7 @@ At the top of `mk64_interface.lua` is a configuration block. This contains infor
 - Savestate Path (loaded from `.env`)
 - Memory Domain
 
-The host IP if running the emulators on the same system as the control server will be localhost, and the port is the start of the range of ports the BizHawk clients will use. (Ex. If 20 clients are connecting, they will use ports 54321 - 54340)
+The host IP is localhost when the emulators run on the same system as the control server. Every client connects to the same port, 54321, and the Python server accepts all of them on one listening socket. Python's `--port` therefore has to stay 54321 unless `PORT` is changed here too. `replay_race.py` always listens on 54321 (`PORT` in `src/replay.py`), so change it there as well.
 
 Set `SAVESTATE_PATH` in `.env` beside `mk64_interface.lua` to the absolute Windows
 path of the savestate you create in the `README.md` setup instructions:
@@ -141,5 +141,10 @@ The recorder pairs that action with the preceding state (the reset response for
 the first sample). It reads each complete packet across as many TCP reads as
 necessary. `R` releases scripted digital inputs and analog holds before loading
 the savestate so human control can resume after a training session.
+
+`replay_race.py` replays a logged race with the same commands: `R`, then the race's
+recorded `S` commands with their original frame skip, then `C`. Because every `S`
+sets the A, B, R and Z buttons and both stick axes on every frame, these commands
+reproduce the race's inputs exactly.
 
 The emulators will freeze until the control server successfully sends a command to each emulator. Under normal operation, they all wait for a successful step, and send the `emu.frameadvance()` command to the emulator to advance the game one frame.

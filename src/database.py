@@ -15,6 +15,7 @@ import platform
 import subprocess
 import time
 from uuid import UUID, uuid4
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,24 @@ def json_value(value):
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+def encode_actions(actions):
+    """Compress a race's 4-byte actions (throttle, steering, drift, item) for race_inputs."""
+    if not actions or len(actions) % 4:
+        raise ValueError("Race inputs must be a nonempty sequence of 4-byte actions")
+    return zlib.compress(bytes(actions))
+
+
+def decode_actions(blob, steps):
+    """Return the 4 * steps action bytes stored by encode_actions."""
+    try:
+        actions = zlib.decompress(blob)
+    except zlib.error as error:
+        raise ValueError("Race inputs are corrupt") from error
+    if steps < 1 or len(actions) != 4 * steps:
+        raise ValueError(f"Race inputs hold {len(actions)} bytes; expected {4 * steps}")
+    return actions
 
 
 @dataclass(frozen=True)
@@ -100,6 +119,21 @@ def migrate(connection):
                 connection.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (path.name,))
 
 
+REPLAY_FIELDS = ("run_id", "environment_index", "attempt_number", "outcome", "episode_steps",
+                 "frame_skip", "actions", "final_state")
+
+
+def load_race_replay(connection, race_id):
+    """Return a race and its stored inputs (None when absent), or None for an unknown race."""
+    row = connection.execute("""
+        SELECT r.run_id, r.environment_index, r.attempt_number, r.outcome, r.episode_steps,
+               i.frame_skip, i.actions, i.final_state
+        FROM races r LEFT JOIN race_inputs i ON i.race_id = r.id
+        WHERE r.id = %s
+    """, (race_id,)).fetchone()
+    return None if row is None else dict(zip(REPLAY_FIELDS, row))
+
+
 def runtime_metadata(device):
     metadata = {"python": platform.python_version(), "platform": platform.platform(),
                 "hostname": platform.node(), "device": str(device),
@@ -153,6 +187,7 @@ class PostgresRunLogger(NullRunLogger):
         self.heartbeat_at = 0.0
         self.lost_races = 0
         self.lost_updates = 0
+        self.lost_race_inputs = 0
         checkpoint = checkpoint or {}
         self.global_step = int(checkpoint.get("global_step", 0)) if not args.eval else 0
         self.update_number = int(checkpoint.get("update", 0)) if not args.eval else 0
@@ -279,7 +314,33 @@ class PostgresRunLogger(NullRunLogger):
                     ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (run_id, environment_index, attempt_number) DO NOTHING
                 """, rows)
+            self._insert_race_inputs(records)
         self._write(insert, races=len(records))
+
+    def _insert_race_inputs(self, records):
+        pending = [record for record in records if record.get("inputs")]
+        if not pending:
+            return
+        try:
+            rows = []
+            for record in pending:
+                inputs = record["inputs"]
+                rows.append((record["id"], inputs["frame_skip"], encode_actions(inputs["actions"]),
+                             inputs["final_state"]))
+            # A savepoint: inputs that cannot be saved must not roll back their races.
+            with self.connection.transaction(), self.connection.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO race_inputs (race_id, frame_skip, actions, final_state)
+                    VALUES (%s,%s,%s,%s)
+                    ON CONFLICT (race_id) DO NOTHING
+                """, rows)
+        except Exception as error:
+            if self.connection.broken:
+                raise  # The races cannot commit either, so _write must count them as lost
+            if not self.lost_race_inputs:
+                print(f"WARNING: Race inputs could not be saved ({type(error).__name__}). "
+                      "Race results are still logged, but these races cannot be replayed.")
+            self.lost_race_inputs += len(pending)
 
     def record_update(self, metrics):
         def insert():
@@ -317,7 +378,9 @@ class PostgresRunLogger(NullRunLogger):
         self._disconnect()
         if self.lost_races or self.lost_updates:
             print(f"Database logging lost/unconfirmed records: {self.lost_races} races, "
-                  f"{self.lost_updates} updates. Outage records are not replayed.")
+                  f"{self.lost_updates} updates. Outage records are not retried.")
+        if self.lost_race_inputs:
+            print(f"Inputs of {self.lost_race_inputs} logged races were not saved; they cannot be replayed.")
 
 
 def create_run_logger(args, device, run_dir, checkpoint, run_id):

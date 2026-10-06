@@ -1,0 +1,12 @@
+# Keep LF line endings in the repo and the working tree, whatever core.autocrlf is set
+# to. The repo is edited from both WSL and Windows, and their git configs differ.
+* text=auto eol=lf
+
+# Binary files: never convert or diff as text.
+*.dll binary
+*.png binary
+*.pdf binary
+*.state binary
+*.n64 binary
+*.npz binary
+*.pth binary

@@ -385,14 +385,6 @@ class RuntimeTests(unittest.TestCase):
         self.manager.shutdown.assert_called_once_with()
         self.writer.close.assert_called_once_with()
 
-    def test_no_display_flag_reaches_emulator_manager(self):
-        # Stop after the manager is built; only its arguments matter here.
-        self.env_factory.side_effect = RuntimeError("stop")
-        for flags, display in (((), True), (("--no-display",), False)):
-            with self.assertRaisesRegex(RuntimeError, "stop"):
-                self.run_main(*flags)
-            self.assertIs(self.manager_factory.call_args.kwargs["display"], display)
-
     def test_invalid_checkpoint_is_logged_as_failed(self):
         path = self.checkpoint({"invalid": True})
         with self.assertRaises(ValueError) as error:

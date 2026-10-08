@@ -20,12 +20,6 @@ local addresses = {
 local address_index = 0
 
 console = {clear = function() end, log = function() end}
--- Report each display change on stderr; stdout carries the wire bytes.
-client = {invisibleemulation = function(enabled) io.stderr:write("invisible ", tostring(enabled), "\n") end}
--- One fake second per command, so the script re-reads its display file before each one.
-os.time = function() return next_command end
-local display_file = arg[1]:match("^(.*[/\\])") .. "display_mode.txt"
-local display_toggles = os.getenv("TOGGLE_DISPLAY") == "1" and {[4] = "off", [8] = "on"} or {}
 savestate = {load = function(path)
     assert(path == os.getenv("SAVESTATE_PATH"))
     assert(digital_cleared and analog_cleared, "Reset must release scripted input")
@@ -70,11 +64,6 @@ local peer = {
     receive = function(_, size)
         assert(size == 1)
         next_command = next_command + 1
-        if display_toggles[next_command] then
-            local file = assert(io.open(display_file, "w"))
-            file:write(display_toggles[next_command], "\n")
-            file:close()
-        end
         return assert(commands[next_command])
     end,
     send = function(_, packet)

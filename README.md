@@ -128,18 +128,6 @@ python main.py --num-envs=20 --total-timesteps=250000000 --save-interval=60
 
 The training script automatically launches the BizHawk emulators, waits for all clients to connect, then begins training. Emulators are arranged in a grid on the left side of your screen — control the layout with `--grid-cols` (default 5) and `--grid-fraction` (default 0.33).
 
-Add `--no-display` to make training noticeably faster. It stops the emulators drawing frames and playing sound. Their windows still open, but stop updating while the races keep running. `launch_emulators.py` accepts the same flag. Leave it off for demo recording and replays, which you need to see.
-
-To check on a run, switch the display from a second terminal while it trains:
-
-```
-python toggle_display.py on    # show video
-python toggle_display.py off   # hide it again
-python toggle_display.py       # print the current state
-```
-
-Every emulator switches within about a second, and emulators relaunched after a crash keep the current state. The setting lives in `display_mode.txt` beside `mk64_interface.lua`. Each run resets it to match its own `--no-display` flag. `launch_emulators.py` and `replay_race.py` also reset it, so starting one of them during training turns the video back on. Use the toggle rather than turning off the display by hand in BizHawk during training. Doing it by hand has frozen the emulator, and training then waits out the 5-minute socket timeout and relaunches every emulator.
-
 If you prefer to manage emulators manually (e.g., for distributed setups), you can still use `launch_emulators.py` in a separate terminal and run `main.py` without the auto-launch.
 
 ### Loading a Checkpoint

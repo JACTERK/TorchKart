@@ -13,5 +13,3 @@ __pycache__/
 runs/
 *.dump
 *.state
-display_mode.txt
-display_mode.txt.tmp

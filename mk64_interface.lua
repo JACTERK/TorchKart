@@ -3,8 +3,6 @@
 -- Load socket library
 package.cpath = package.cpath .. ";?.dll"
 local socket = require("socket")
--- The main loop's socket variable is also called client, so keep BizHawk's library here.
-local bizhawk_client = client
 
 -- Read .env beside this script, even when BizHawk uses another working directory.
 local SCRIPT_DIR = debug.getinfo(1, "S").source:sub(2):match("^(.*[/\\])") or "./"
@@ -38,8 +36,6 @@ local SAVESTATE_PATH = os.getenv("SAVESTATE_PATH") or read_env("SAVESTATE_PATH")
 assert(SAVESTATE_PATH and SAVESTATE_PATH:match("%S"),
     "Set SAVESTATE_PATH to the absolute savestate path in " .. ENV_PATH)
 local MEMORY_DOMAIN = "RDRAM"
--- "on" or "off", written by EmulatorManager (--no-display) and toggle_display.py.
-local DISPLAY_FILE = SCRIPT_DIR .. "display_mode.txt"
 
 -- {address (hex), num_bytes}
 local MEMORY_MAP = {
@@ -129,33 +125,8 @@ local function get_state_bytes()
     return table.concat(byte_chunks)
 end
 
--- Turn BizHawk's invisible emulation (no frames drawn, no sound) on or off to match DISPLAY_FILE.
--- A missing file means the display is on. Starts unknown so the first check always applies,
--- since invisible emulation outlives a restarted script.
-local display_on = nil
-local last_display_check = nil
-
-local function sync_display()
-    local now = os.time()
-    if now == last_display_check then
-        return
-    end
-    last_display_check = now
-
-    local file = io.open(DISPLAY_FILE, "r")
-    local mode = file and file:read("*l")
-    if file then file:close() end
-    local want_on = not (mode and mode:match("^%s*(%a+)") == "off")
-    if want_on ~= display_on then
-        bizhawk_client.invisibleemulation(not want_on)
-        display_on = want_on
-        console.log("Display " .. (want_on and "on" or "off"))
-    end
-end
-
 -- --- Main ---
 console.clear()
-sync_display()
 console.log("Attempting to connect to Python server...")
 
 local client
@@ -196,7 +167,6 @@ while true do
 
     -- If pcall succeeded, command_char_or_err holds the character
     local command_char = command_char_or_err
-    sync_display()
 
     if command_char == "R" then
         -- Reset command

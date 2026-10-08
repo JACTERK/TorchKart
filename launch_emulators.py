@@ -24,9 +24,6 @@ def parse_launcher_args():
                         help="Number of columns for the emulator window grid layout.")
     parser.add_argument("--grid-fraction", type=float, default=0.33,
                         help="Fraction of screen width to use for the emulator grid (0.0-1.0).")
-    parser.add_argument("--no-display", action="store_true",
-                        help="Stop the emulators drawing frames and playing sound, which runs faster. "
-                             "Windows still open but stay frozen.")
 
     return parser.parse_args()
 
@@ -41,7 +38,6 @@ def main():
         lua_script=args.lua_script,
         grid_cols=args.grid_cols,
         grid_fraction=args.grid_fraction,
-        display=not args.no_display,
     )
     manager.launch()
 

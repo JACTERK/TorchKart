@@ -72,7 +72,6 @@ def run(args, *, run_id=None, run_dir=None):
                 lua_script=args.lua_script,
                 grid_cols=args.grid_cols,
                 grid_fraction=args.grid_fraction,
-                display=not args.no_display,
             )
             cleanup.callback(emulator_manager.shutdown)
 

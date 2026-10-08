@@ -233,33 +233,16 @@ class ProtocolIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fixtures = Path(directory) / "states.bin"
             fixtures.write_bytes(b"".join(state(i, lap=3 if i == 9 else 0) for i in range(10)))
-            # Run a copy so the display file it reads never touches the repository's own.
-            script = Path(directory) / "mk64_interface.lua"
-            shutil.copy(ROOT / "mk64_interface.lua", script)
-            display = Path(directory) / "display_mode.txt"
-            results = {}
-            # (initial display file, toggle mid-run) -> invisibleemulation calls in order
-            for name, initial, toggle, expected_calls in (
-                    ("missing file", None, False, ["invisible false"]),
-                    ("off at launch", "off\n", False, ["invisible true"]),
-                    ("toggled off then on", "on\n", True, ["invisible false", "invisible true", "invisible false"])):
-                display.unlink(missing_ok=True)
-                if initial is not None:
-                    display.write_text(initial)
-                result = subprocess.run([shutil.which("luajit") or shutil.which("lua"),
-                    str(ROOT / "tests/lua/demo_protocol.lua"), str(script), str(fixtures)],
-                    env={**os.environ, "SAVESTATE_PATH": "test.state", "TOGGLE_DISPLAY": "1" if toggle else "0"},
-                    capture_output=True, timeout=10)
-                results[name] = (result, expected_calls)
+            result = subprocess.run([shutil.which("luajit") or shutil.which("lua"),
+                str(ROOT / "tests/lua/demo_protocol.lua"), str(ROOT / "mk64_interface.lua"),
+                str(fixtures)], env={**os.environ, "SAVESTATE_PATH": "test.state"},
+                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
         expected = state()
         for i, steering in enumerate([0, 1, 1, 2, 2, 2, 3, 3, 4], 1):
             expected += state(i, lap=3 if i == 9 else 0)
             expected += bytes((i % 3, steering, i % 2, (i + 1) % 2))
-        for name, (result, expected_calls) in results.items():
-            with self.subTest(name):
-                self.assertEqual(result.returncode, 0, result.stderr.decode())
-                self.assertEqual(result.stdout, expected)
-                self.assertEqual(result.stderr.decode().splitlines(), expected_calls)
+        self.assertEqual(result.stdout, expected)
 
     def test_real_tcp_recorder_cli_creates_npz(self):
         with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:

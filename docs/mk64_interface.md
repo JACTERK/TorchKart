@@ -29,6 +29,8 @@ Lua script after changing `.env`.
 
 The memory domain (used by BizHawk to read memory from the emulator) for N64 emulation is `RDRAM`.
 
+The display is controlled by `display_mode.txt` beside the script. Its first word is `on` or `off`, and a missing file means `on`. The script checks the file at startup and then at most once a second, before handling a command. When the state changes, it calls `client.invisibleemulation`, which stops or resumes drawing frames and playing sound. Emulation runs faster with the display off. The first check always applies the state, because invisible emulation stays on in BizHawk after a script restarts. `EmulatorManager` writes the file once per run (`off` with `--no-display`), and `toggle_display.py` changes it during a run. The script keeps BizHawk's library as `bizhawk_client`, because its socket variable, `client`, hides the library in the main loop.
+
 ## Architecture
 
 ### `MEMORY_MAP`

@@ -19,6 +19,8 @@
 - Every logged race with at least one answered step stores its controller inputs in a new `race_inputs` table: the zlib-compressed 4-byte action of each answered step, the frame skip, and the final emulator state. Apply migration `003_race_inputs.sql` with `python -m src.database migrate`. If only a race's inputs cannot be saved, its results are still logged.
 - `python replay_race.py <race-id>` replays a logged race in one BizHawk emulator at real-time speed (`--speed` changes it). It checks that the race ends in the recorded state, then closes the emulator. It refuses to start while training, evaluation or demo recording listens on `127.0.0.1:54321` (the default `--host`), so run it between training runs.
 - The console's "Episode Finish" line ends with the race id to pass to `replay_race.py`.
+- `--no-display` (training, evaluation, `manage_runs.py` and `launch_emulators.py`) starts the emulators without drawing frames or playing sound, which makes training faster.
+- `python toggle_display.py on|off` switches the display of every running emulator within about a second, without interrupting training. Emulators relaunched after a crash keep the current state. The state is stored in `display_mode.txt` beside `mk64_interface.lua`, which the Lua script checks once a second.
 
 ### Fixed
 

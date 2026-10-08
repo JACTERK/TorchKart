@@ -6,6 +6,8 @@ import ctypes.wintypes
 import os
 import threading
 
+from src.display import write_display
+
 # Win32 constants
 SW_SHOWNOACTIVATE = 4
 WNDENUMPROC = ctypes.WINFUNCTYPE(
@@ -64,7 +66,8 @@ class EmulatorManager:
     in a grid, and shutting them down cleanly.
     """
 
-    def __init__(self, num_envs, bizhawk_exe, rom_path, lua_script, grid_cols=5, grid_fraction=0.5):
+    def __init__(self, num_envs, bizhawk_exe, rom_path, lua_script, grid_cols=5, grid_fraction=0.5,
+                 display=True):
         self.num_envs = num_envs
         self.bizhawk_exe = os.path.abspath(bizhawk_exe)
         self.rom_path = os.path.abspath(rom_path)
@@ -72,6 +75,8 @@ class EmulatorManager:
         self.grid_cols = grid_cols
         self.grid_fraction = grid_fraction
         self.processes = []
+        # Written once per run; launch() leaves it alone so crash relaunches keep a toggled state.
+        write_display(self.lua_script, display)
 
     def launch(self):
         """Spawn all BizHawk emulator instances and arrange their windows."""

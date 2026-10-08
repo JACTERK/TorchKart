@@ -114,6 +114,40 @@ TensorBoard can be used to visualize agent performance over time.
 
 TensorBoard will be accessible on localhost at `http://localhost:6006`.
 
+#### Analysing TensorBoard logs with the helper or Claude Code
+
+`.claude/skills/tensorboard-analysis/` is a Claude Code skill for exploring the
+TensorBoard logs in `runs/` without the database. It is the counterpart of the
+[run-analysis skill](#analysing-runs-with-the-helper-or-claude-code). Ask Claude Code
+a question such as "where does my latest run's return come from?" or "which checkpoint
+should I evaluate?". It lists the runs, asks clarifying questions where needed, and
+answers with a table, a PNG chart, or an interactive HTML chart. Its helper also works
+on its own from the repository root, in WSL or Windows, with
+[uv](https://docs.astral.sh/uv/), or plain `python` where `tensorboard` and
+`matplotlib` are installed:
+
+```bash
+uv run .claude/skills/tensorboard-analysis/scripts/tblogs.py runs
+uv run .claude/skills/tensorboard-analysis/scripts/tblogs.py query "SELECT outcome, count(*) FROM episodes WHERE run_id = :run GROUP BY 1" --run 5b11a3fd
+uv run .claude/skills/tensorboard-analysis/scripts/tblogs.py plot --run 5b11a3fd --x global_step --y estimated_race_time_seconds --rolling 200 \
+  "SELECT global_step, estimated_race_time_seconds FROM episodes WHERE run_id = :run AND outcome = 'completed'"
+```
+
+The helper reads the event files into SQLite tables:
+- `runs`, with the logged hyperparameters as JSON in `config`
+- `episodes`, one per race attempt
+- `reward_components`, the `rewards/*` tags
+- `updates`, PPO diagnostics including `update_kl`, with the matching checkpoint path
+
+The tables are cached in the gitignored `analysis/tblogs.sqlite`, and only new or
+changed runs are re-read. `--rebuild` re-reads everything. Queries use SQLite syntax on
+a read-only connection, plus `median`, `percentile` and `stddev` aggregates.
+
+TensorBoard does not record why an attempt ended. The helper marks attempts as
+`completed`, `stuck`, or `other`, where `other` covers shutdowns, emulator crashes and
+recovery resets, so completion rates match the database's. Tested SQL for common
+questions is in `.claude/skills/tensorboard-analysis/reference/recipes.md`.
+
 ## Start Training
 
 To save run results in PostgreSQL, complete the [database setup](#postgresql-run-logging)
@@ -517,6 +551,30 @@ FROM training_updates WHERE run_id = :'run_id'::uuid ORDER BY update_number;
 
 SELECT config FROM runs WHERE id = :'run_id'::uuid;
 ```
+
+### Analysing runs with the helper or Claude Code
+
+`.claude/skills/run-analysis/` is a Claude Code skill for exploring this database. Ask
+Claude Code a question such as "how is training going?" or "compare the race times of
+my last two runs". It lists the runs, asks clarifying questions where needed, and
+answers with a table, a PNG chart, or an interactive HTML chart, whichever you choose.
+Its helper also works on its own from the repository root, in WSL or Windows, with
+[uv](https://docs.astral.sh/uv/) (or plain `python` with `requirements.txt` installed):
+
+```bash
+uv run .claude/skills/run-analysis/scripts/rundb.py runs
+uv run .claude/skills/run-analysis/scripts/rundb.py query "SELECT outcome, count(*) FROM races WHERE run_id = %(run)s GROUP BY 1" --run 5b11a3fd
+uv run .claude/skills/run-analysis/scripts/rundb.py plot --run 5b11a3fd --x global_step --y estimated_race_time_seconds --rolling 200 \
+  "SELECT global_step, estimated_race_time_seconds FROM races WHERE run_id = %(run)s AND outcome = 'completed'"
+uv run .claude/skills/run-analysis/scripts/rundb.py actions <race-id>
+```
+
+It reads the connection settings from `.env` (logging must be enabled) and opens a
+read-only session whose transactions are always rolled back. `--run` accepts the
+8-character run prefixes it prints. `runs` marks `running` rows without a heartbeat
+in the last 5 minutes as `stale`. Charts and `--csv`/`--json` exports go to the
+gitignored `analysis/` folder. Tested SQL for common questions is in
+`.claude/skills/run-analysis/reference/recipes.md`.
 
 ### Persistence and backups
 

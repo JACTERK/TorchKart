@@ -19,6 +19,8 @@
 - Every logged race with at least one answered step stores its controller inputs in a new `race_inputs` table: the zlib-compressed 4-byte action of each answered step, the frame skip, and the final emulator state. Apply migration `003_race_inputs.sql` with `python -m src.database migrate`. If only a race's inputs cannot be saved, its results are still logged.
 - `python replay_race.py <race-id>` replays a logged race in one BizHawk emulator at real-time speed (`--speed` changes it). It checks that the race ends in the recorded state, then closes the emulator. It refuses to start while training, evaluation or demo recording listens on `127.0.0.1:54321` (the default `--host`), so run it between training runs.
 - The console's "Episode Finish" line ends with the race id to pass to `replay_race.py`.
+- A `run-analysis` Claude Code skill (`.claude/skills/run-analysis/`) answers questions about logged runs with tables, PNG charts, or interactive HTML charts, asking clarifying questions when a request is ambiguous. Its read-only helper, `rundb.py` (`runs`, `schema`, `query`, `plot`, `actions`), also runs on its own with `uv run`. Output goes to the gitignored `analysis/` folder.
+- A `tensorboard-analysis` Claude Code skill (`.claude/skills/tensorboard-analysis/`) does the same for the TensorBoard logs in `runs/`, with no database needed. Its helper, `tblogs.py` (`runs`, `schema`, `tags`, `query`, `plot`), rebuilds race attempts, reward components, and PPO updates (including `update_kl` and checkpoint paths) as SQLite tables. It caches them in `analysis/tblogs.sqlite` and re-reads only new or changed runs.
 
 ### Fixed
 

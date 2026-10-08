@@ -3,6 +3,7 @@
 !LICENSE.md
 !README.md
 !CHANGELOG.md
+!.claude/skills/**/*.md
 *.n64
 bizhawk/
 .env
@@ -13,3 +14,5 @@ __pycache__/
 runs/
 *.dump
 *.state
+analysis/
+.claude/settings.local.json

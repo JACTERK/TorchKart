@@ -33,6 +33,12 @@ def build_parser(*, include_eval=True):
                              "or KL-adaptive (default: linear).")
     parser.add_argument("--desired-kl", type=float, default=0.01,
                         help="Target policy change (KL) per update for --lr-schedule adaptive.")
+    parser.add_argument("--final-desired-kl", type=float, default=None,
+                        help="KL target at the end of training for --lr-schedule adaptive "
+                             "(default: --desired-kl, a constant target).")
+    parser.add_argument("--kl-anneal-start", type=float, default=0.0,
+                        help="Fraction of training after which the adaptive KL target moves linearly "
+                             "from --desired-kl to --final-desired-kl (default: 0).")
     parser.add_argument("--min-lr", type=float, default=1e-6,
                         help="Lowest learning rate for --lr-schedule adaptive.")
     parser.add_argument("--max-lr", type=float, default=1e-3,
@@ -100,6 +106,12 @@ def validate_args(parser, args):
         if args.lr_schedule == "adaptive":
             if not args.desired_kl > 0:
                 parser.error("--desired-kl must be positive")
+            if args.final_desired_kl is None:
+                args.final_desired_kl = args.desired_kl
+            if not 0 < args.final_desired_kl <= args.desired_kl:
+                parser.error("--final-desired-kl must be positive and at most --desired-kl")
+            if not 0 <= args.kl_anneal_start < 1:
+                parser.error("--kl-anneal-start must be at least 0 and below 1")
             if not 0 < args.min_lr <= args.learning_rate <= args.max_lr:
                 parser.error("--lr-schedule adaptive requires 0 < --min-lr <= --learning-rate <= --max-lr")
     return args

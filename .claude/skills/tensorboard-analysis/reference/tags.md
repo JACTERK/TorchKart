@@ -77,7 +77,7 @@
 | `learning_rate` | `charts/learning_rate`: the LR this update used. |
 | `steps_per_second` | `charts/SPS`: the average since this run's process started, not per update. |
 | `policy_loss`, `value_loss`, `entropy`, `approx_kl`, `clip_fraction`, `grad_norm` | From the last minibatch (`losses/*`, `charts/grad_norm`). |
-| `update_kl` | `losses/update_kl`: mean approximate KL over the final epoch. The adaptive schedule steers it toward `desired_kl` (recipe 8). |
+| `update_kl` | `losses/update_kl`: mean approximate KL over the final epoch. The adaptive schedule steers its running average toward a KL target that may anneal from `desired_kl` to `final_desired_kl` (recipe 8). |
 | `explained_variance` | Over the full rollout. Near 1 means a good value function; ≤ 0 means it is useless. |
 | `entropy_throttle`, `entropy_steering`, `entropy_drift`, `entropy_item` | `entropy/*`: per action head. The maximums are ln 3 ≈ 1.10, ln 5 ≈ 1.61, ln 2 ≈ 0.69 and ln 2 ≈ 0.69, and a head near its maximum is still acting randomly. |
 | `checkpoint_path` | `dir/checkpoint_update_<update_number>.pth` when that file exists. Deleted checkpoints aren't listed. |

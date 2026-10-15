@@ -124,25 +124,61 @@ ORDER BY head, global_step;
 
 ## 8. KL control and the learning rate
 
-`update_kl` is logged for every schedule. With `--lr-schedule adaptive`, the next update's LR is divided by 1.5 when `update_kl > 2 × desired_kl` and multiplied by 1.5 when it is below `desired_kl / 2`, within `min_lr`/`max_lr`. Plot `update_kl` and `learning_rate` (with `--logy`) as two charts.
+`update_kl` is logged for every schedule. With `--lr-schedule adaptive`, the schedule keeps a running average (EMA, α = 0.1) of `update_kl`. It divides the next update's LR by 1.05 while that average is above 1.1 × the KL target, and multiplies it by 1.05 while the average is below target / 1.1, within `min_lr`/`max_lr`. The target is `desired_kl` until `kl_anneal_start` of training, then moves linearly to `final_desired_kl` at the last update.
+
+**Old rule.** Adaptive runs started before this rule (run 4, `3d1e28bc`, whose config has no `final_desired_kl`) divided or multiplied the LR by 1.5 whenever a *single* update's KL was above 2 × or below 0.5 × `desired_kl`.
+
+The queries rebuild each update's target from the config and compare it with `kl_avg10`, a 10-update rolling mean. That mean is SQLite's stand-in for the EMA, so it is approximate. Configs without the newer keys get a constant `desired_kl` target, and runs logged without `desired_kl` get NULL. Plot `kl_avg10` and `target_kl` as series of one chart, and `learning_rate` (with `--logy`) as a second chart.
 
 ```sql
-SELECT u.run_id, u.update_number, u.global_step, u.update_kl,
-       r.config ->> 'desired_kl' AS desired_kl, u.update_kl / (r.config ->> 'desired_kl') AS kl_ratio,
-       u.learning_rate, r.config ->> 'lr_schedule' AS schedule
-FROM updates u JOIN runs r ON r.id = u.run_id
-WHERE u.run_id IN selected ORDER BY u.run_id, u.update_number;
+WITH u AS (
+    SELECT u.run_id, u.update_number, u.global_step, u.update_kl, u.learning_rate,
+           avg(u.update_kl) OVER (PARTITION BY u.run_id ORDER BY u.update_number
+                                  ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS kl_avg10,
+           r.config ->> 'lr_schedule' AS schedule,
+           CAST(r.config ->> 'desired_kl' AS REAL) AS d0,
+           CAST(coalesce(r.config ->> 'final_desired_kl', r.config ->> 'desired_kl') AS REAL) AS d1,
+           CAST(coalesce(r.config ->> 'kl_anneal_start', 0) AS REAL) AS anneal_start,
+           coalesce(CAST(r.config ->> 'total_timesteps' AS INTEGER) / CAST(r.config ->> 'batch_size' AS INTEGER),
+                    max(u.update_number) OVER (PARTITION BY u.run_id)) AS num_updates
+    FROM updates u JOIN runs r ON r.id = u.run_id
+    WHERE u.run_id IN selected
+), t AS (
+    SELECT *, CASE WHEN progress <= anneal_start THEN d0
+                   ELSE d0 + (d1 - d0) * min(1.0, (progress - anneal_start) / (1 - anneal_start)) END AS target_kl
+    FROM (SELECT *, CAST(update_number - 1 AS REAL) / max(1, num_updates - 1) AS progress FROM u)
+)
+SELECT run_id, update_number, global_step, update_kl, kl_avg10, target_kl,
+       kl_avg10 / target_kl AS kl_ratio, learning_rate, schedule
+FROM t ORDER BY run_id, update_number;
 ```
 
-How often the KL stayed in the adaptive band:
+How often the averaged KL stayed in the adaptive band (±10% holds the rate), and how often it was within ±20% of the target:
 
 ```sql
-SELECT u.run_id, count(*) AS updates,
-       round(100.0 * avg(u.update_kl > 2 * (r.config ->> 'desired_kl')), 1) AS pct_above,
-       round(100.0 * avg(u.update_kl < (r.config ->> 'desired_kl') / 2), 1) AS pct_below,
-       median(u.update_kl) AS median_kl
-FROM updates u JOIN runs r ON r.id = u.run_id
-WHERE u.run_id IN selected GROUP BY 1;
+WITH u AS (
+    SELECT u.run_id, u.update_number, u.global_step, u.update_kl, u.learning_rate,
+           avg(u.update_kl) OVER (PARTITION BY u.run_id ORDER BY u.update_number
+                                  ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS kl_avg10,
+           r.config ->> 'lr_schedule' AS schedule,
+           CAST(r.config ->> 'desired_kl' AS REAL) AS d0,
+           CAST(coalesce(r.config ->> 'final_desired_kl', r.config ->> 'desired_kl') AS REAL) AS d1,
+           CAST(coalesce(r.config ->> 'kl_anneal_start', 0) AS REAL) AS anneal_start,
+           coalesce(CAST(r.config ->> 'total_timesteps' AS INTEGER) / CAST(r.config ->> 'batch_size' AS INTEGER),
+                    max(u.update_number) OVER (PARTITION BY u.run_id)) AS num_updates
+    FROM updates u JOIN runs r ON r.id = u.run_id
+    WHERE u.run_id IN selected
+), t AS (
+    SELECT *, CASE WHEN progress <= anneal_start THEN d0
+                   ELSE d0 + (d1 - d0) * min(1.0, (progress - anneal_start) / (1 - anneal_start)) END AS target_kl
+    FROM (SELECT *, CAST(update_number - 1 AS REAL) / max(1, num_updates - 1) AS progress FROM u)
+)
+SELECT run_id, count(*) AS updates,
+       round(100.0 * avg(kl_avg10 > target_kl * 1.1), 1) AS pct_above,
+       round(100.0 * avg(kl_avg10 < target_kl / 1.1), 1) AS pct_below,
+       round(100.0 * avg(kl_avg10 BETWEEN target_kl / 1.2 AND target_kl * 1.2), 1) AS pct_within_20,
+       median(update_kl) AS median_kl
+FROM t GROUP BY 1;
 ```
 
 ## 9. Reward components

@@ -197,7 +197,8 @@ The default is `0`; accepted values range from `0` through `4294967295`. The see
 | `adaptive` | Adjusts the rate after each update to keep the policy change near `--desired-kl`. |
 
 ```bash
-python main.py --num-envs=20 --total-timesteps=250000000 --lr-schedule adaptive --desired-kl 0.01
+python main.py --num-envs=20 --total-timesteps=250000000 --lr-schedule adaptive \
+    --desired-kl 0.01 --final-desired-kl 0.002 --kl-anneal-start 0.65
 ```
 
 The linear rate at a given update depends on the budget, so resuming with a
@@ -205,17 +206,34 @@ different `--total-timesteps` changes it. The constant rate replaces any rate
 stored in a loaded optimizer state, such as the `1e-3` saved by pretraining.
 
 The adaptive schedule averages the approximate KL divergence over each update's
-final epoch. If that average is above twice `--desired-kl` (default `0.01`), the
-rate is divided by 1.5; if below half, multiplied by 1.5. The rate stays between `--min-lr`
+final epoch (`losses/update_kl`). One update's value is noisy, so the schedule
+keeps a running average of it (each new update weighs 10%) and compares that
+average with the current KL target. If the average is more than 10% above the
+target, the rate is divided by 1.05; if more than 10% below, it is multiplied by
+1.05; otherwise it holds. A single noisy update moves the average only a tenth of
+the way, so it can't change the rate on its own. The rate stays between `--min-lr`
 (default `1e-6`) and `--max-lr` (default `1e-3`), which must bracket
 `--learning-rate`. Each new rate applies from the next update, so
 `charts/learning_rate` and the database's `learning_rate` show the rate each
 update used. The rate changes once per update rather than per minibatch because
 the defaults take 1,280 optimizer steps per update (128 minibatches × 10 epochs).
 
-Adaptive checkpoints store the next update's rate as `adaptive_lr`. Resuming with
-`--lr-schedule adaptive` continues from it, within the current bounds; pretrained,
-older, and linear or constant checkpoints start at `--learning-rate`.
+The KL target is `--desired-kl` (default `0.01`) until `--kl-anneal-start` of
+training (a fraction, default `0`), then moves linearly to `--final-desired-kl`
+at the last update. `--final-desired-kl` defaults to `--desired-kl`, which keeps
+the target constant; it must be positive and at most `--desired-kl`. A constant
+target holds the rate roughly level to the end, so the policy never settles the
+way it does under `linear`. Lowering the target late in training (the example
+above starts at 65% and ends at `0.002`, about where linear runs' KL ends) lets
+the schedule lower the rate for that phase. The target depends on the update
+number and the budget, so, as with `linear`, resuming with a different
+`--total-timesteps` changes it.
+
+Adaptive checkpoints store the next update's rate as `adaptive_lr` and the KL
+average as `adaptive_kl_ema`. Resuming with `--lr-schedule adaptive` continues
+from them, within the current bounds; pretrained, older, and linear or constant
+checkpoints start at `--learning-rate`, and checkpoints without an average
+restart it from the first update.
 
 TensorBoard logs the averaged KL as `losses/update_kl` for every schedule, while
 `losses/approx_kl` and the database's KL column still report the last minibatch.

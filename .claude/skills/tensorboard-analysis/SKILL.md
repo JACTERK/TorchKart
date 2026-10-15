@@ -120,6 +120,6 @@ If any dimension that changes the answer is unresolved, ask **one** `AskUserQues
 ## Examples
 
 - **"Where does c729ac24's return come from?"** Ask about output format. Run recipe 9 with `--run c729ac24 --param bucket=1000000` and plot `mean_value` by `step` with `--series component`. Then point out the trade-off between the time penalty and progress.
-- **"Is KL staying near the target?"** Run recipe 8. Plot `update_kl`, and `learning_rate` with `--logy`, as two charts, and report the in-band percentages from the second query. Under a `linear` schedule the LR doesn't react to KL, so say so.
+- **"Is KL staying near the target?"** Run recipe 8. Plot `kl_avg10` against `target_kl`, and `learning_rate` with `--logy`, as two charts, and report the in-band percentages from the second query. Under a `linear` schedule the LR doesn't react to KL, so say so. Adaptive runs without `final_desired_kl` in their config used the older, noise-driven rule.
 - **"Which checkpoint of 5b11a3fd should I evaluate?"** No questions needed. Run recipe 12 with `--param window=500000` and answer with a table. Recommend the checkpoint with the best median among those with a high completion rate and enough races, and give the eval command.
 - **"How is training going?" with database logging off.** Run `runs` and see one live run. Ask which run, which metric (completion and median time recommended) and the output format. Then run recipe 2 with `--param bucket=1000000` and plot `completion_pct` and `median_s` as two charts.

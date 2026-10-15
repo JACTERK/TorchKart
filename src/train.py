@@ -1,3 +1,4 @@
+import math
 import time
 import os
 from contextlib import ExitStack, contextmanager
@@ -206,18 +207,46 @@ def _evaluate(envs, agent, device, writer, logger):
         _record_races(envs, writer, logger)
 
 
-def _adapt_learning_rate(lr, kl, desired_kl, min_lr, max_lr):
-    """Nudge the learning rate so each update moves the policy by about desired_kl."""
-    if kl > 2.0 * desired_kl:
-        return max(min_lr, lr / 1.5)
-    if kl < desired_kl / 2.0:
-        return min(max_lr, lr * 1.5)
+# Adaptive schedule. A single update's KL is noisy (about ±20%), so the rate follows
+# a running average of it and moves in small steps only while that leaves the band.
+KL_EMA_ALPHA = 0.1   # Weight of the newest update_kl in the average (about a 10-update window)
+KL_TOLERANCE = 1.1   # Hold the rate while the average is within target / 1.1 .. target * 1.1
+LR_STEP = 1.05       # Multiplicative rate change per update outside the band
+
+
+def _smooth_kl(kl_ema, kl):
+    """Running average of update_kl. Starts at the first finite value and skips NaN or inf."""
+    if not math.isfinite(kl):
+        return kl_ema
+    if kl_ema is None:
+        return kl
+    return (1.0 - KL_EMA_ALPHA) * kl_ema + KL_EMA_ALPHA * kl
+
+
+def _kl_target(update, num_updates, desired_kl, final_desired_kl, anneal_start):
+    """desired_kl until anneal_start (a fraction of training), then linear to final_desired_kl at the last update."""
+    progress = (update - 1) / max(1, num_updates - 1)
+    if progress <= anneal_start:
+        return desired_kl
+    fraction = min(1.0, (progress - anneal_start) / (1.0 - anneal_start))
+    return desired_kl + (final_desired_kl - desired_kl) * fraction
+
+
+def _adapt_learning_rate(lr, kl_ema, target, min_lr, max_lr):
+    """Step the rate so each update moves the policy by about target, within [min_lr, max_lr]."""
+    if kl_ema is None:
+        return lr
+    if kl_ema > target * KL_TOLERANCE:
+        return max(min_lr, lr / LR_STEP)
+    if kl_ema < target / KL_TOLERANCE:
+        return min(max_lr, lr * LR_STEP)
     return lr
 
 
 def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
     adaptive_lr = args.learning_rate
+    adaptive_kl_ema = None
 
     # --- Setup Storage ---
     # This buffer will store the rollouts
@@ -245,6 +274,8 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
         # Continue an adaptive schedule; other checkpoints (including BC) start at --learning-rate
         if args.lr_schedule == "adaptive" and "adaptive_lr" in checkpoint:
             adaptive_lr = min(args.max_lr, max(args.min_lr, checkpoint["adaptive_lr"]))
+            # Older adaptive checkpoints have no average; it restarts from the first update
+            adaptive_kl_ema = checkpoint.get("adaptive_kl_ema")
 
     initial_global_step = global_step
     logger.progress(global_step, start_update - 1)
@@ -394,7 +425,10 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
         update_kl = torch.stack(epoch_kls).mean().item()
         if args.lr_schedule == "adaptive":
             # Takes effect next update, so the logged LR is the one this update used
-            adaptive_lr = _adapt_learning_rate(adaptive_lr, update_kl, args.desired_kl, args.min_lr, args.max_lr)
+            adaptive_kl_ema = _smooth_kl(adaptive_kl_ema, update_kl)
+            target_kl = _kl_target(min(update + 1, num_updates), num_updates, args.desired_kl,
+                                   args.final_desired_kl, args.kl_anneal_start)
+            adaptive_lr = _adapt_learning_rate(adaptive_lr, adaptive_kl_ema, target_kl, args.min_lr, args.max_lr)
 
         # --- Log Metrics ---
         elapsed = max(time.monotonic() - start_time, 1e-9)
@@ -442,8 +476,9 @@ def _train(args, envs, agent, device, writer, run_dir, checkpoint, logger):
                 'run_id': str(logger.run_id),
             }
             if args.lr_schedule == "adaptive":
-                # The LR for the next update, so a resumed run continues the schedule
+                # The LR for the next update and the KL average, so a resumed run continues the schedule
                 checkpoint_data['adaptive_lr'] = adaptive_lr
+                checkpoint_data['adaptive_kl_ema'] = adaptive_kl_ema
             torch.save(checkpoint_data, checkpoint_path)
             print(f"Checkpoint saved to {checkpoint_path}")
 

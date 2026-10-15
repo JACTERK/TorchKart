@@ -21,6 +21,7 @@ class ArgumentTests(unittest.TestCase):
             "--num-minibatches", "4", "--use-transformer", "--seq-length", "64",
             "--load-checkpoint", "checkpoint with spaces.pth", "--learning-rate", "0.001",
             "--lr-schedule", "adaptive", "--desired-kl", "0.02",
+            "--final-desired-kl", "0.002", "--kl-anneal-start", "0.65",
         ])
         self.assertEqual((args.num_runs, args.seed, args.random_seeds), (3, 0, False))
         self.assertEqual((args.batch_size, args.minibatch_size), (128, 32))
@@ -28,6 +29,7 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(args.load_checkpoint, "checkpoint with spaces.pth")
         self.assertEqual(args.learning_rate, 0.001)
         self.assertEqual((args.lr_schedule, args.desired_kl), ("adaptive", 0.02))
+        self.assertEqual((args.final_desired_kl, args.kl_anneal_start), (0.002, 0.65))
 
     def test_invalid_cli_fails_before_starting_workers(self):
         for flags in ([], ["--num-runs", "0"], ["--num-runs", "-1"],

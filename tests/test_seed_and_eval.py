@@ -126,11 +126,21 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual((defaults.lr_schedule, defaults.desired_kl), ("linear", 0.01))
         # The adaptive bounds do not constrain the other schedules.
         self.assertEqual(parse("--learning-rate", "0.01").learning_rate, 0.01)
-        self.assertEqual(parse("--lr-schedule", "adaptive", "--desired-kl", "0.02").desired_kl, 0.02)
+        adaptive = parse("--lr-schedule", "adaptive", "--desired-kl", "0.02")
+        # Without --final-desired-kl the target stays constant.
+        self.assertEqual((adaptive.desired_kl, adaptive.final_desired_kl, adaptive.kl_anneal_start), (0.02, 0.02, 0.0))
+        annealed = parse("--lr-schedule", "adaptive", "--final-desired-kl", "0.002", "--kl-anneal-start", "0.65")
+        self.assertEqual((annealed.final_desired_kl, annealed.kl_anneal_start), (0.002, 0.65))
         for flags in (
             ("--lr-schedule", "cosine"),
             ("--lr-schedule", "adaptive", "--desired-kl", "0"),
             ("--lr-schedule", "adaptive", "--desired-kl", "nan"),
+            ("--lr-schedule", "adaptive", "--final-desired-kl", "0.02"),  # Above --desired-kl
+            ("--lr-schedule", "adaptive", "--final-desired-kl", "0"),
+            ("--lr-schedule", "adaptive", "--final-desired-kl", "nan"),
+            ("--lr-schedule", "adaptive", "--kl-anneal-start", "1"),
+            ("--lr-schedule", "adaptive", "--kl-anneal-start", "-0.1"),
+            ("--lr-schedule", "adaptive", "--kl-anneal-start", "nan"),
             ("--lr-schedule", "adaptive", "--min-lr", "0"),
             ("--lr-schedule", "adaptive", "--learning-rate", "0.01"),
             ("--lr-schedule", "adaptive", "--min-lr", "1e-3", "--max-lr", "1e-4"),
@@ -158,26 +168,51 @@ class ArgumentTests(unittest.TestCase):
             checkpoint = Path(directory) / "agent.pth"
             checkpoint.touch()
             args = parse("--eval", "--load-checkpoint", str(checkpoint), "--num-minibatches", "0",
-                         "--lr-schedule", "adaptive", "--desired-kl", "0")
+                         "--lr-schedule", "adaptive", "--desired-kl", "0", "--kl-anneal-start", "2")
             self.assertTrue(args.eval)
             self.assertEqual(args.load_checkpoint, str(checkpoint))
 
 
 class AdaptiveLearningRateTests(unittest.TestCase):
-    def test_learning_rate_follows_policy_change(self):
+    def test_learning_rate_follows_smoothed_policy_change(self):
         adapt = train._adapt_learning_rate
-        for kl, expected in (
-            (0.03, 1e-4 / 1.5),   # Policy moved too far: slow down
-            (0.001, 1e-4 * 1.5),  # Policy barely moved: speed up
+        for kl_ema, expected in (
+            (0.012, 1e-4 / 1.05),  # Policy moved too far: slow down
+            (0.008, 1e-4 * 1.05),  # Policy barely moved: speed up
             (0.01, 1e-4),
-            (0.02, 1e-4),         # Band edges hold
-            (0.005, 1e-4),
-            (float("nan"), 1e-4),
+            (0.011, 1e-4),         # Band edges hold
+            (0.01 / 1.1, 1e-4),
+            (None, 1e-4),          # No average yet
         ):
-            with self.subTest(kl=kl):
-                self.assertEqual(adapt(1e-4, kl, 0.01, 1e-6, 1e-3), expected)
-        self.assertEqual(adapt(1.2e-6, 0.03, 0.01, 1e-6, 1e-3), 1e-6)
-        self.assertEqual(adapt(9e-4, 0.001, 0.01, 1e-6, 1e-3), 1e-3)
+            with self.subTest(kl_ema=kl_ema):
+                self.assertEqual(adapt(1e-4, kl_ema, 0.01, 1e-6, 1e-3), expected)
+        self.assertEqual(adapt(1.02e-6, 0.03, 0.01, 1e-6, 1e-3), 1e-6)
+        self.assertEqual(adapt(9.9e-4, 0.001, 0.01, 1e-6, 1e-3), 1e-3)
+
+    def test_kl_average_ignores_single_spikes(self):
+        smooth = train._smooth_kl
+        self.assertEqual(smooth(None, 0.012), 0.012)
+        for bad in (float("nan"), float("inf")):
+            with self.subTest(kl=bad):
+                self.assertIsNone(smooth(None, bad))
+                self.assertEqual(smooth(0.012, bad), 0.012)
+        # A spike moves the average a tenth of the way.
+        self.assertAlmostEqual(smooth(0.012, 0.022), 0.013)
+        # Run 4's three LR cuts each came from one spike on an average near 0.0117; none moves the rate now.
+        for spike in (0.0213, 0.0220, 0.0216):
+            with self.subTest(spike=spike):
+                kl_ema = smooth(0.0117, spike)
+                self.assertEqual(train._adapt_learning_rate(1e-4, kl_ema, 0.0117, 1e-6, 1e-3), 1e-4)
+
+    def test_kl_target_anneals_after_start(self):
+        target = train._kl_target
+        self.assertEqual([target(update, 5, 0.01, 0.01, 0.0) for update in range(1, 6)], [0.01] * 5)
+        annealed = [target(update, 5, 0.01, 0.002, 0.5) for update in range(1, 6)]
+        # Holds through half of training, then falls linearly to the final target at the last update.
+        for value, expected in zip(annealed, (0.01, 0.01, 0.01, 0.006, 0.002)):
+            self.assertAlmostEqual(value, expected)
+        self.assertAlmostEqual(target(3, 5, 0.01, 0.002, 0.0), 0.006)
+        self.assertEqual(target(1, 1, 0.01, 0.002, 0.0), 0.01)
 
 
 class PolicyTests(unittest.TestCase):
@@ -460,21 +495,26 @@ class RuntimeTests(unittest.TestCase):
                 self.run_main("--total-timesteps", "8", "--learning-rate", "0.001", "--lr-schedule", schedule)
                 self.assertEqual(self.logged_learning_rates(), expected)
                 self.assertNotIn("adaptive_lr", self.save.call_args.args[0])
+                self.assertNotIn("adaptive_kl_ema", self.save.call_args.args[0])
 
     def test_adaptive_schedule_adjusts_between_updates(self):
         self.env = FakeEnv(max_steps=None)
         with patch.object(train, "_adapt_learning_rate", return_value=4e-4) as adapt:
             self.run_main("--total-timesteps", "8", "--learning-rate", "0.001", "--lr-schedule", "adaptive",
-                          "--update-epochs", "2")
+                          "--update-epochs", "2", "--final-desired-kl", "0.002")
         # Each update uses the rate chosen after the previous one.
         self.assertEqual(self.logged_learning_rates(), [0.001, 4e-4])
         update_kls = self.logged_scalars("losses/update_kl")
-        self.assertEqual(adapt.call_args_list, [call(0.001, update_kls[0], 0.01, 1e-6, 1e-3),
-                                                call(4e-4, update_kls[1], 0.01, 1e-6, 1e-3)])
+        first_ema = train._smooth_kl(None, update_kls[0])
+        second_ema = train._smooth_kl(first_ema, update_kls[1])
+        # Each rate is chosen against the next update's target, which reaches --final-desired-kl at the last update.
+        self.assertEqual(adapt.call_args_list, [call(0.001, first_ema, 0.002, 1e-6, 1e-3),
+                                                call(4e-4, second_ema, 0.002, 1e-6, 1e-3)])
         # With one minibatch per epoch, the final-epoch mean is the last minibatch's KL, not an all-epoch mean.
         self.assertEqual(update_kls, self.logged_scalars("losses/approx_kl"))
         self.assertTrue(all(kl > 0 for kl in update_kls))
-        self.assertEqual(self.save.call_args.args[0]["adaptive_lr"], 4e-4)
+        saved = self.save.call_args.args[0]
+        self.assertEqual((saved["adaptive_lr"], saved["adaptive_kl_ema"]), (4e-4, second_ema))
 
     def test_resumed_learning_rate(self):
         agent = ActorCriticMLP(self.env)
@@ -493,6 +533,20 @@ class RuntimeTests(unittest.TestCase):
                 path = self.checkpoint({**pretrained, **saved})
                 self.run_main("--load-checkpoint", path, "--learning-rate", "5e-4", "--lr-schedule", schedule)
                 self.assertEqual(self.logged_learning_rates(), [expected])
+
+    def test_resumed_kl_average(self):
+        agent = ActorCriticMLP(self.env)
+        pretrained = {"update": 0, "global_step": 0, "agent_state_dict": agent.state_dict(),
+                      "optimizer_state_dict": torch.optim.Adam(agent.parameters(), lr=5e-4).state_dict(),
+                      "adaptive_lr": 2e-4}
+        # Run 4's checkpoints have no average, so it restarts from the first update.
+        for saved, expected in (({"adaptive_kl_ema": 0.015}, 0.015), ({}, None)):
+            with self.subTest(saved=saved):
+                self.env = FakeEnv()
+                path = self.checkpoint({**pretrained, **saved})
+                with patch.object(train, "_smooth_kl", wraps=train._smooth_kl) as smooth:
+                    self.run_main("--load-checkpoint", path, "--learning-rate", "5e-4", "--lr-schedule", "adaptive")
+                self.assertEqual(smooth.call_args.args[0], expected)
 
 
 class EnvironmentCleanupTests(unittest.TestCase):

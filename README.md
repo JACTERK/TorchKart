@@ -28,15 +28,16 @@ The reward is designed so that finishing the race sooner always earns a higher r
 ```text
 reward = 0.5 * (new_progress - old_progress)   # path points; negative when driving backwards
          - 3.75 * frame_skip / 60              # 3.75 per simulated second (0.25 per step at frame_skip 4)
-         - 1.0 * wall_hit                      # each detected wall collision
+         - 1.0 * wall_hit                      # each step a wall value changes (contact)
          + 100 * finished                      # crossing the line to end lap 3
          - 20 * stuck                          # 61 consecutive steps without forward progress
 ```
 
 The progress counter is cumulative across laps, so every completed race earns the
-same progress total: about 945 on Luigi Raceway, whose three laps span roughly
-1,890 path points. A completed race therefore returns about
-`1045 - 3.75 * race_seconds`, minus wall hits, and every second saved adds 3.75.
+same progress total: 956.5 on Luigi Raceway, where a race from the savestate covers
+1,913 cumulative path points (the start is about 20 points behind the line, then three
+631-point laps). A completed race therefore returns `1056.5 - 3.75 * race_seconds`,
+minus one per wall-contact step, and every second saved adds 3.75.
 Finishing takes precedence over the stuck penalty on the same step. The weights are
 class constants on `MK64Env`.
 
@@ -295,7 +296,17 @@ Add `--eval` to run a saved policy without training:
 python main.py --eval --load-checkpoint runs/<experiment>/checkpoint_update_N.pth --num-envs 1 --seed 42
 ```
 
-Evaluation chooses the most likely action for each control and continues across episode resets until you press **Ctrl+C**. It requires an existing checkpoint containing `agent_state_dict`; optimizer state and training counters are not required. No training updates or new checkpoints are produced, and `--total-timesteps` and other training settings are ignored.
+Evaluation chooses the most likely action for each control and continues across episode resets until you press **Ctrl+C**, or until `--eval-episodes` races have finished (below). It requires an existing checkpoint containing `agent_state_dict`; optimizer state and training counters are not required. No training updates or new checkpoints are produced, and `--total-timesteps` and other training settings are ignored.
+
+For a fixed-length benchmark, add `--eval-episodes N`. Evaluation then stops by itself after N races that ended in a finish or a stuck termination, counted across all emulators. Emulator crashes and recovery resets don't count. With several emulators the last step can finish a few extra races, and they are all kept:
+
+```bash
+python main.py --eval --load-checkpoint runs/<experiment>/checkpoint_update_720.pth --use-transformer --seq-length 128 --num-envs 1 --eval-episodes 3
+```
+
+Every evaluation, whether it stops by itself or with Ctrl+C, writes `eval_summary.json` to its `runs/MK64_EVAL_<timestamp>_<id>` folder. It has the checkpoint (path, source run, update, global step), the settings, the completion rate, race-time min/median/mean/max, counts of other outcomes, and one entry per race with its id, outcome, time, steps, reward, wall hits, mini-turbos and mushroom use. With database logging on, the same races are also stored as an `evaluation` run.
+
+Because evaluation always picks the most likely action and the race starts from a fixed savestate, repeated races of one checkpoint are identical, so a few races are enough to confirm a checkpoint's time.
 
 Match the checkpoint's architecture: for a Transformer checkpoint, also pass `--use-transformer` and the same `--seq-length` used during training. Environment and emulator flags work as usual. Episode metrics are printed and logged to a separate `runs/MK64_EVAL_<timestamp>_<id>` TensorBoard run.
 

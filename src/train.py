@@ -1,3 +1,4 @@
+import json
 import math
 import time
 import os
@@ -105,7 +106,12 @@ def run(args, *, run_id=None, run_dir=None):
                     ) from e
 
             if args.eval:
-                _evaluate(envs, agent, device, writer, logger)
+                def write_summary(eval_status, records, global_step):
+                    _write_eval_summary(run_dir, _eval_summary(
+                        args, checkpoint, run_id, eval_status, records, global_step))
+
+                _evaluate(envs, agent, device, writer, logger,
+                          max_episodes=args.eval_episodes, on_finish=write_summary)
             else:
                 _train(args, envs, agent, device, writer, run_dir, checkpoint, logger)
         status = "completed"
@@ -135,6 +141,7 @@ def _record_races(envs, writer, logger):
     for record in records:
         _log_episode(writer, record["episode"], record["environment_index"], logger.global_step,
                      race_id=record.get("id"))
+    return records
 
 
 @contextmanager
@@ -190,21 +197,118 @@ def _log_episode(writer, ep_info, env_index, global_step, race_id=None):
         writer.add_scalar("charts/completed_race_time", race_time, global_step)
 
 
+# Outcomes decided by the policy. Infrastructure outcomes (emulator_error,
+# recovery_reset, ...) don't count towards --eval-episodes.
+AGENT_OUTCOMES = ("completed", "stuck")
+
+
 @torch.inference_mode()
-def _evaluate(envs, agent, device, writer, logger):
+def _evaluate(envs, agent, device, writer, logger, *, max_episodes=0, on_finish=None):
+    """Run the greedy policy until max_episodes agent outcomes (0 = until Ctrl+C).
+
+    on_finish(status, records, global_step) is called however evaluation ends.
+    """
     agent.eval()
     next_obs, _ = envs.reset()
     global_step = 0
-    print("Starting evaluation with the most likely actions. Press Ctrl+C to stop.")
+    records = []
+    episodes = 0
+    status = "failed"
+    if max_episodes:
+        print(f"Starting evaluation with the most likely actions for {max_episodes} races.")
+    else:
+        print("Starting evaluation with the most likely actions. Press Ctrl+C to stop.")
 
-    while True:
-        observations = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
-        action, _, _, _, _ = agent.get_action_and_value(observations, deterministic=True)
-        global_step += envs.num_envs
-        logger.progress(global_step)
-        next_obs, _, _, _, _ = envs.step(action.cpu().numpy())
+    try:
+        while not max_episodes or episodes < max_episodes:
+            observations = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
+            action, _, _, _, _ = agent.get_action_and_value(observations, deterministic=True)
+            global_step += envs.num_envs
+            logger.progress(global_step)
+            next_obs, _, _, _, _ = envs.step(action.cpu().numpy())
 
-        _record_races(envs, writer, logger)
+            finished = _record_races(envs, writer, logger)
+            records.extend(finished)
+            for record in finished:
+                if record["outcome"] in AGENT_OUTCOMES:
+                    episodes += 1
+                    if max_episodes:
+                        print(f"  Evaluation race {episodes}/{max_episodes}: {record['outcome']}")
+        status = "completed"
+    except KeyboardInterrupt:
+        status = "interrupted"
+        raise
+    finally:
+        if on_finish is not None:
+            on_finish(status, records, global_step)
+
+
+def _eval_summary(args, checkpoint, run_id, status, records, global_step):
+    """Structured result of one evaluation, written to eval_summary.json."""
+    races = []
+    for record in records:
+        episode = record.get("episode", {})
+        races.append({
+            "race_id": str(record["id"]) if record.get("id") is not None else None,
+            "environment_index": record.get("environment_index"),
+            "outcome": record["outcome"],
+            "race_time_seconds": episode.get("race_time"),
+            "episode_steps": episode.get("l"),
+            "final_lap": episode.get("final_lap"),
+            "reward": episode.get("r"),
+            "wall_hits": episode.get("wall_hits"),
+            "drift_boosts": episode.get("drift_boosts"),
+            "mushrooms_used": episode.get("mushrooms_used"),
+            "avg_progress_per_step": episode.get("avg_progress_per_step"),
+        })
+    agent_races = [race for race in races if race["outcome"] in AGENT_OUTCOMES]
+    times = sorted(race["race_time_seconds"] for race in agent_races if race["outcome"] == "completed")
+    other = {}
+    for race in races:
+        if race["outcome"] not in AGENT_OUTCOMES:
+            other[race["outcome"]] = other.get(race["outcome"], 0) + 1
+    checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
+    return {
+        "run_id": str(run_id),
+        "status": status,
+        "checkpoint": {
+            "path": args.load_checkpoint,
+            "source_run_id": str(checkpoint["run_id"]) if checkpoint.get("run_id") is not None else None,
+            "update": checkpoint.get("update"),
+            "global_step": checkpoint.get("global_step"),
+        },
+        "config": {
+            "use_transformer": args.use_transformer,
+            "seq_length": args.seq_length if args.use_transformer else None,
+            "num_envs": args.num_envs,
+            "frame_skip": args.frame_skip,
+            "seed": args.seed,
+            "eval_episodes": args.eval_episodes,
+            "action_selection": "most_likely",
+        },
+        "steps": global_step,
+        "races": len(agent_races),
+        "completed": len(times),
+        "stuck": len(agent_races) - len(times),
+        "completion_rate": len(times) / len(agent_races) if agent_races else None,
+        "race_time_seconds": {
+            "min": times[0],
+            "median": float(np.median(times)),
+            "mean": float(np.mean(times)),
+            "max": times[-1],
+        } if times else None,
+        "other_outcomes": other,
+        "attempts": races,
+    }
+
+
+def _write_eval_summary(run_dir, summary):
+    os.makedirs(run_dir, exist_ok=True)
+    path = os.path.join(run_dir, "eval_summary.json")
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(summary, file, indent=2)
+    print(f"Evaluation summary written to {path}")
+    return path
 
 
 # Adaptive schedule. A single update's KL is noisy (about ±20%), so the rate follows

@@ -85,9 +85,12 @@ def build_parser(*, include_eval=True):
                         help="Path to a .pth checkpoint to resume training or evaluate with --eval.")
     if include_eval:
         parser.add_argument("--eval", action="store_true",
-                            help="Evaluate --load-checkpoint using the most likely actions until Ctrl+C, without training.")
+                            help="Evaluate --load-checkpoint using the most likely actions, without training.")
+        parser.add_argument("--eval-episodes", type=int, default=0,
+                            help="With --eval, stop after this many completed or stuck races across all "
+                                 "emulators and write eval_summary.json (0 = run until Ctrl+C).")
     else:
-        parser.set_defaults(eval=False)
+        parser.set_defaults(eval=False, eval_episodes=0)
 
     return parser
 
@@ -95,6 +98,10 @@ def build_parser(*, include_eval=True):
 def validate_args(parser, args):
     if not 0 <= args.seed <= 2**32 - 1:
         parser.error("--seed must be between 0 and 4294967295")
+    if args.eval_episodes < 0:
+        parser.error("--eval-episodes must be 0 or more")
+    if args.eval_episodes and not args.eval:
+        parser.error("--eval-episodes requires --eval")
     if args.eval:
         if not args.load_checkpoint:
             parser.error("--eval requires --load-checkpoint")

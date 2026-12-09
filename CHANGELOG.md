@@ -9,7 +9,9 @@
 ### Added
 
 - `--seed` configures the PyTorch and NumPy random seed before model initialization, with a default of `0`.
-- `--eval --load-checkpoint <path>` runs a saved policy without training or saving checkpoints. Evaluation chooses the most likely actions and continues until Ctrl+C.
+- `--eval --load-checkpoint <path>` runs a saved policy without training or saving checkpoints. Evaluation chooses the most likely actions and continues until Ctrl+C, or until `--eval-episodes` races have finished.
+- `--eval-episodes N` stops evaluation after N finished or stuck races across all emulators. Emulator crashes and recovery resets don't count. The default of `0` keeps running until Ctrl+C.
+- Each evaluation writes `eval_summary.json` to its run folder, with the checkpoint details, the completion rate, race-time statistics and a list of every race, including when it is stopped with Ctrl+C.
 - Evaluation supports both MLP and Transformer policies, logs every completed episode, and writes metrics to separate `MK64_EVAL` TensorBoard runs.
 - CLI validation rejects invalid seeds and missing evaluation checkpoints. Incompatible checkpoints report the architecture settings to check.
 - Usage documentation and 16 automated tests covering seeding, action selection, evaluation, cleanup, and training checkpoint resume.

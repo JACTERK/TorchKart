@@ -7,6 +7,7 @@ and checkpoint loading use real PyTorch on CPU.
 import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
 import socket
 import sys
@@ -163,6 +164,22 @@ class ArgumentTests(unittest.TestCase):
                     self.assertEqual(error.exception.code, 2)
                     self.assertIn(message, stderr.getvalue())
 
+    def test_eval_episodes_validation(self):
+        self.assertEqual(parse().eval_episodes, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "agent.pth"
+            checkpoint.touch()
+            self.assertEqual(parse("--eval", "--load-checkpoint", str(checkpoint), "--eval-episodes", "10").eval_episodes, 10)
+            for flags, message in (
+                (("--eval-episodes", "3"), "--eval-episodes requires --eval"),
+                (("--eval", "--load-checkpoint", str(checkpoint), "--eval-episodes", "-1"), "--eval-episodes must be 0 or more"),
+            ):
+                with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as error:
+                        parse(*flags)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(message, stderr.getvalue())
+
     def test_eval_accepts_checkpoint_and_ignores_batch_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "agent.pth"
@@ -256,6 +273,16 @@ class PolicyTests(unittest.TestCase):
                 self.assertFalse(torch.equal(first, third))
 
 
+class EvalSummaryFileTests(unittest.TestCase):
+    def test_summary_file_is_written_as_json(self):
+        summary = {"status": "completed", "races": 1, "attempts": [{"race_time_seconds": 112.333}]}
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            run_dir = Path(directory) / "runs" / "MK64_EVAL_1_abcd"  # Created if missing
+            written = train._write_eval_summary(str(run_dir), summary)
+            self.assertEqual(Path(written), run_dir / "eval_summary.json")
+            self.assertEqual(json.loads(Path(written).read_text(encoding="utf-8")), summary)
+
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -283,6 +310,7 @@ class RuntimeTests(unittest.TestCase):
         self.stack.enter_context(patch.object(train, "ActorCriticMLP", side_effect=lambda env: self.create_agent(ActorCriticMLP, env)))
         self.stack.enter_context(patch.object(train, "ActorCriticTransformer", side_effect=lambda env, **kwargs: self.create_agent(ActorCriticTransformer, env, **kwargs)))
         self.save = self.stack.enter_context(patch.object(train.torch, "save"))
+        self.write_summary = self.stack.enter_context(patch.object(train, "_write_eval_summary"))
         self.stack.enter_context(patch.object(train.os, "makedirs"))
         self.stack.enter_context(patch.object(train, "tqdm", side_effect=lambda values, **kwargs: values))
 
@@ -379,6 +407,74 @@ class RuntimeTests(unittest.TestCase):
                 self.assert_cleaned_up()
                 self.writer.reset_mock()
                 self.manager.reset_mock()
+
+    def eval_checkpoint(self):
+        source_run = uuid4()
+        path = self.checkpoint({"agent_state_dict": ActorCriticMLP(self.env).state_dict(),
+                                "update": 720, "global_step": 23592960, "run_id": str(source_run)})
+        return path, source_run
+
+    def summary(self):
+        self.write_summary.assert_called_once()
+        run_dir, summary = self.write_summary.call_args.args
+        self.assertIn("runs/MK64_EVAL_", run_dir)
+        return summary
+
+    def test_eval_stops_after_requested_races(self):
+        self.env = FakeEnv(max_steps=None)  # Never interrupts by itself
+        path, source_run = self.eval_checkpoint()
+        self.run_main("--eval", "--load-checkpoint", path, "--eval-episodes", "3", "--seed", "5")
+        # Two emulators finish a race each step, so the third race arrives on step 2.
+        self.assertEqual(len(self.env.actions), 2)
+        self.logger.finish.assert_called_once_with("completed")
+        self.env.finish_active_attempts.assert_called_once_with("run_end")
+        self.assert_cleaned_up()
+        summary = self.summary()
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(summary["checkpoint"], {"path": path, "source_run_id": str(source_run),
+                                                 "update": 720, "global_step": 23592960})
+        self.assertEqual(summary["config"]["seed"], 5)
+        self.assertEqual(summary["config"]["eval_episodes"], 3)
+        self.assertEqual(summary["config"]["action_selection"], "most_likely")
+        self.assertEqual((summary["races"], summary["completed"], summary["stuck"]), (4, 4, 0))
+        self.assertEqual(summary["completion_rate"], 1.0)
+        self.assertEqual(summary["race_time_seconds"], {"min": 1.5, "median": 1.5, "mean": 1.5, "max": 1.5})
+        self.assertEqual(summary["steps"], 4)
+        self.assertEqual(len(summary["attempts"]), 4)
+        self.assertEqual(summary["attempts"][0]["episode_steps"], 4)
+        self.assertIn("Evaluation race 3/3: completed", self.output.getvalue())
+        json.dumps(summary)  # Serializable as written
+
+    def test_eval_counts_only_agent_outcomes(self):
+        self.env = FakeEnv(max_steps=None)
+        step = self.env.step
+
+        def step_with_outcomes(actions):
+            result = step(actions)
+            # Emulator 0 gets stuck and emulator 1 crashes on every step.
+            self.env.records[-2]["outcome"] = "stuck"
+            self.env.records[-2]["episode"] = {"r": -20.0, "l": 61, "final_lap": 1}
+            self.env.records[-1]["outcome"] = "emulator_error"
+            return result
+
+        self.env.step = step_with_outcomes
+        path, _ = self.eval_checkpoint()
+        self.run_main("--eval", "--load-checkpoint", path, "--eval-episodes", "2")
+        self.assertEqual(len(self.env.actions), 2)
+        summary = self.summary()
+        self.assertEqual((summary["races"], summary["completed"], summary["stuck"]), (2, 0, 2))
+        self.assertEqual(summary["completion_rate"], 0.0)
+        self.assertIsNone(summary["race_time_seconds"])
+        self.assertEqual(summary["other_outcomes"], {"emulator_error": 2})
+
+    def test_interrupted_eval_still_writes_summary(self):
+        path, _ = self.eval_checkpoint()
+        self.run_main("--eval", "--load-checkpoint", path)
+        self.logger.finish.assert_called_once_with("interrupted")
+        summary = self.summary()
+        self.assertEqual(summary["status"], "interrupted")
+        self.assertEqual(summary["config"]["eval_episodes"], 0)
+        self.assertEqual(summary["races"], 4)
 
     def test_invalid_checkpoint_stops_before_emulators(self):
         for payload in ({"optimizer_state_dict": {}}, [1, 2, 3]):

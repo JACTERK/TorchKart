@@ -10,12 +10,22 @@ At the top of `mk64_interface.lua` is a configuration block. This contains infor
 
 - Host IP
 - Port
-- Savestate Path
+- Savestate Path (loaded from `.env`)
 - Memory Domain
 
-The host IP if running the emulators on the same system as the control server will be localhost, and the port is the start of the range of ports the BizHawk clients will use. (Ex. If 20 clients are connecting, they will use ports 54321 - 54340)
+The host IP is localhost when the emulators run on the same system as the control server. Every client connects to the same port, 54321, and the Python server accepts all of them on one listening socket. Python's `--port` therefore has to stay 54321 unless `PORT` is changed here too. `replay_race.py` always listens on 54321 (`PORT` in `src/replay.py`), so change it there as well.
 
-The savestate path is an absolute path to the savestate you create in the setup instructions in the `README.md` file.
+Set `SAVESTATE_PATH` in `.env` beside `mk64_interface.lua` to the absolute Windows
+path of the savestate you create in the `README.md` setup instructions:
+
+```dotenv
+SAVESTATE_PATH="C:/path/to/TorchKart/mk64_start.state"
+```
+
+The script reads `.env` from its own directory, regardless of BizHawk's working
+directory. An existing `SAVESTATE_PATH` process environment variable takes
+precedence. A missing or empty setting produces an error at startup. Restart the
+Lua script after changing `.env`.
 
 The memory domain (used by BizHawk to read memory from the emulator) for N64 emulation is `RDRAM`.
 
@@ -34,7 +44,7 @@ The current memory map reads 50 bytes across 13 addresses:
 | `0x0F69C4`   | 4     | x velocity            | float             | Kart's X-axis velocity                                  |
 | `0x0F69CC`   | 4     | y velocity            | float             | Kart's Y-axis velocity                                  |
 | `0x0F69C8`   | 4     | z velocity            | float             | Kart's Z-axis velocity                                  |
-| `0x163288`   | 4     | path progress         | signed int        | Progress along the track (0 to ~1000)                   |
+| `0x163288`   | 4     | path progress         | signed int        | Path points traversed, cumulative across laps (~1,890 over three laps of Luigi Raceway) |
 | `0x164390`   | 4     | lap                   | signed int        | Current lap (-1 = behind start line, 3 = finished)      |
 | `0x0F69BC`   | 2     | orientation           | unsigned short    | Heading angle (0 to 65535)                              |
 | `0x0F6BC4`   | 4     | wall_1                | fixed-point 16.16 | Wall proximity sensor 1                                 |
@@ -43,7 +53,12 @@ The current memory map reads 50 bytes across 13 addresses:
 | `0x18CFE4`   | 4     | speed                 | float             | Current speed                                           |
 | `0x0F69A0`   | 4     | mushroom count        | fixed-point 16.16 | Mushroom count (14=3, 13=2, 12=1, 0=0)                  |
 | `0x0E9E74`   | 4     | drift state           | unsigned int      | 0=not drifting, 2=drifting on road, 4=drifting off-road |
-| `0x0F6A4C`   | 4     | mushroom boost        | unsigned int      | 0=inactive, 8192=active (resets on expiry or wall hit)  |
+| `0x0F6A4C`   | 4     | player effects        | unsigned bitfield | Mini-turbo `0x100`, mushroom boost `0x2000`; flags can coexist |
+
+Python keeps the name `mushroom_boost_raw` for the player-effects field so that
+checkpoints and demos stay compatible. The mushroom-boost observation still matches
+the exact value `8192`. The `drift_boosts` metric counts rising edges of the
+mini-turbo bit `0x100`. The reward does not use this field.
 
 
 ### `STEERING_VALUES`
@@ -118,6 +133,18 @@ For the `S` command, the client receives 5 bytes: 1 byte for `frame_skip` follow
 
 Frame skip is used to speed up training time by repeating the same action for `n` number of frames, combining the feature data over those frames, and returning them to the server. 
 
-For the `D` command, the script reads the human's joypad input after frame advance, maps it back to the multi-discrete action encoding, and sends 54 bytes total (50 state bytes + 4 action bytes).
+For the `D` command, the script reads the human's joypad input after frame advance,
+maps it back to the multi-discrete action encoding, and sends 54 bytes total
+(50 resulting-state bytes + 4 action bytes). `joypad.get(1)` includes the analog
+`X Axis` value as well as digital buttons; BizHawk has no `joypad.getanalog` API.
+The recorder pairs that action with the preceding state (the reset response for
+the first sample). It reads each complete packet across as many TCP reads as
+necessary. `R` releases scripted digital inputs and analog holds before loading
+the savestate so human control can resume after a training session.
+
+`replay_race.py` replays a logged race with the same commands: `R`, then the race's
+recorded `S` commands with their original frame skip, then `C`. Because every `S`
+sets the A, B, R and Z buttons and both stick axes on every frame, these commands
+reproduce the race's inputs exactly.
 
 The emulators will freeze until the control server successfully sends a command to each emulator. Under normal operation, they all wait for a successful step, and send the `emu.frameadvance()` command to the emulator to advance the game one frame.

@@ -1,22 +1,18 @@
-"""
-Records a human demonstration for behavioral cloning.
+"""Record human (pre-action observation, action) pairs for behavioral cloning.
 
-Usage:
-    python -m src.record_demo --output demos/my_demo.npz
-
-Play 3 laps normally with a controller in BizHawk. The script records
-(observation, action) pairs and saves them when the race finishes or
-you press Ctrl+C.
+Run ``python -m src.record_demo --output demos/my_demo.npz``, then connect
+one BizHawk instance running mk64_interface.lua. Finish the race or press Ctrl+C
+to save. Each sample represents one emulated frame.
 """
 import argparse
+from contextlib import closing
 import os
 import socket
-import struct
 import time
 
 import numpy as np
 
-from src.environment import MK64Env
+from src.environment import MK64Env, preprocess_state
 
 
 def parse_demo_args():
@@ -28,176 +24,94 @@ def parse_demo_args():
     return parser.parse_args()
 
 
-def main():
-    args = parse_demo_args()
+def recv_exact(conn, size):
+    """Read one complete protocol message even when TCP splits it into chunks."""
+    data = bytearray()
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError(f"Client disconnected after {len(data)}/{size} bytes")
+        data.extend(chunk)
+    return bytes(data)
 
-    if args.output is None:
-        os.makedirs("demos", exist_ok=True)
-        args.output = f"demos/demo_{int(time.time())}.npz"
 
-    # Ensure output directory exists
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
-
-    # We reuse MK64Env's parsing constants
-    state_size = MK64Env.STATE_SIZE_BYTES  # 50 bytes
-    state_format = MK64Env.STATE_FORMAT
-    state_names = MK64Env.STATE_NAMES
-    num_features = MK64Env.NUM_OBS_FEATURES  # 14
-    action_size = 4  # 4 bytes for multi-discrete action
-
-    # Setup server socket
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind((args.host, args.port))
-    server.listen(1)
-    server.settimeout(300)
-
-    print(f"Demo recorder listening on {args.host}:{args.port}")
-    print("Launch BizHawk with the Lua script and connect...")
-
-    conn, addr = server.accept()
-    conn.settimeout(300)
-    print(f"Client connected from {addr}")
-
-    # Send reset command to load save state
+def record_demo(conn, observations, actions):
+    """Append complete samples so an interrupted connection can still be saved."""
+    drift_counters = np.zeros(1, dtype=np.float32)
+    last_angles = np.zeros(1, dtype=np.float32)
     conn.sendall(b'R')
-    init_state = conn.recv(state_size)
-    print(f"Save state loaded ({len(init_state)} bytes). Start playing!")
+    obs, state = preprocess_state(
+        recv_exact(conn, MK64Env.STATE_SIZE_BYTES), drift_counters, last_angles)
+    # Match MK64Env.reset_at's derived-feature tracking after the initial state.
+    drift_counters[:] = 0
+    last_angles[:] = 0
+    print("Save state loaded. Start playing!")
     print("Press Ctrl+C to stop and save the recording.\n")
 
-    # Storage for recorded data
-    observations = []
-    actions = []
+    while state["lap"] < 3:
+        conn.sendall(b'D')
+        data = recv_exact(conn, MK64Env.STATE_SIZE_BYTES + MK64Env.NUM_ACTION_BYTES)
+        action = np.frombuffer(data[MK64Env.STATE_SIZE_BYTES:], dtype=np.uint8).astype(np.int32)
+        if np.any(action >= MK64Env.ACTION_DIMS):
+            raise ValueError(f"Invalid demo action: {action.tolist()}")
 
-    # Tracking for derived features (mimics environment logic)
-    drift_counter = 0.0
-    last_angle = 0.0
+        # D returns the resulting state and the input used to reach it. The
+        # policy must learn that input from the preceding observation.
+        next_obs, next_state = preprocess_state(
+            data[:MK64Env.STATE_SIZE_BYTES], drift_counters, last_angles,
+            old_wall_values=(state["raw_wall_1"], state["raw_wall_2"]))
+        observations.append(obs)
+        actions.append(action)
+        obs, state = next_obs, next_state
 
-    frame_count = 0
+        if len(actions) % 60 == 0:
+            print(f"  Frame {len(actions)}: Lap {state['lap']}, "
+                  f"Progress {state['progress']:.0f}, Speed {state['speed']:.1f}")
+
+    print(f"\nRace finished! Recorded {len(actions)} frames.")
+
+
+def main():
+    args = parse_demo_args()
+    output = args.output or f"demos/demo_{time.time_ns()}.npz"
+    if not output.endswith(".npz"):
+        output += ".npz"
+    os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+    observations, actions = [], []
 
     try:
-        while True:
-            # Send demo command
-            conn.sendall(b'D')
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind((args.host, args.port))
+            server.listen(1)
+            server.settimeout(300)
+            print(f"Demo recorder listening on {args.host}:{args.port}")
+            print("Launch one BizHawk instance with the Lua script and connect...")
 
-            # Receive state bytes + 4 action bytes
-            data = conn.recv(state_size + action_size)
-            if len(data) < state_size + action_size:
-                print(f"Incomplete data ({len(data)} bytes). Stopping.")
-                break
-
-            state_bytes = data[:state_size]
-            action_bytes = data[state_size:]
-
-            # Parse state
-            try:
-                raw_values = struct.unpack(state_format, state_bytes)
-            except struct.error as e:
-                print(f"Struct error: {e}. Stopping.")
-                break
-
-            state = dict(zip(state_names, raw_values))
-
-            # Normalize features (same logic as environment._parse_and_preprocess)
-            norm_x_vel = state["x_vel"] / 5.0
-            norm_y_vel = state["y_vel"] / 5.0
-            norm_speed = state["speed"] / 80.0
-
-            angle_radians = (state["orientation"] / 65536.0) * 2 * np.pi
-            norm_sin_angle = np.sin(angle_radians)
-            norm_cos_angle = np.cos(angle_radians)
-
-            norm_center = state["track_center_dist"]
-            norm_progress = state["path_progress"] / 1900.0
-            norm_lap = state["lap"] / 3.0
-
-            # Mushroom count
-            mushroom_raw = state["mushroom_raw"] >> 16
-            if mushroom_raw >= 14:
-                mushroom_count = 3
-            elif mushroom_raw >= 13:
-                mushroom_count = 2
-            elif mushroom_raw >= 12:
-                mushroom_count = 1
-            else:
-                mushroom_count = 0
-            norm_mushrooms = mushroom_count / 3.0
-
-            # Drift state
-            drift_active = 1.0 if state["drift_state"] != 0 else 0.0
-            if drift_active > 0.5:
-                drift_counter += 1.0
-            else:
-                drift_counter = 0.0
-            drift_duration = min(drift_counter / 180.0, 1.0)
-
-            # Mushroom boost
-            mushroom_boost_active = 1.0 if state["mushroom_boost_raw"] == 8192 else 0.0
-
-            # Angular velocity
-            angular_diff = angle_radians - last_angle
-            if angular_diff > np.pi:
-                angular_diff -= 2 * np.pi
-            elif angular_diff < -np.pi:
-                angular_diff += 2 * np.pi
-            last_angle = angle_radians
-            angular_velocity = np.clip(angular_diff / 0.5, -1.0, 1.0)
-
-            # Build observation (14 features)
-            obs = np.array([
-                norm_x_vel, norm_y_vel, norm_speed,
-                norm_sin_angle, norm_cos_angle,
-                norm_center, 0.0,  # wall_hit not tracked in demo mode
-                norm_progress, norm_lap, norm_mushrooms,
-                drift_active, drift_duration,
-                mushroom_boost_active, angular_velocity
-            ], dtype=np.float32)
-
-            # Parse action bytes
-            action = np.array([
-                action_bytes[0],  # throttle
-                action_bytes[1],  # steering
-                action_bytes[2],  # drift
-                action_bytes[3],  # item
-            ], dtype=np.int32)
-
-            observations.append(obs)
-            actions.append(action)
-            frame_count += 1
-
-            # Print progress
-            if frame_count % 60 == 0:
-                lap = state["lap"]
-                progress = state["path_progress"]
-                speed = state["speed"]
-                print(f"  Frame {frame_count}: Lap {lap}, Progress {progress:.0f}, Speed {speed:.1f}")
-
-            # Check if race finished
-            if state["lap"] >= 3:
-                print(f"\nRace finished! Recorded {frame_count} frames.")
-                break
-
+            conn, addr = server.accept()
+            with closing(conn):
+                conn.settimeout(300)
+                print(f"Client connected from {addr}")
+                try:
+                    record_demo(conn, observations, actions)
+                finally:
+                    try:
+                        conn.sendall(b'C')
+                    except OSError:
+                        pass
     except KeyboardInterrupt:
-        print(f"\nRecording stopped by user. Recorded {frame_count} frames.")
+        print(f"\nRecording stopped by user. Recorded {len(actions)} frames.")
     finally:
-        # Save recording
-        if frame_count > 0:
+        # Save complete pairs even if a later packet or socket operation fails.
+        if actions:
             obs_array = np.stack(observations)
             act_array = np.stack(actions)
-            np.savez(args.output, observations=obs_array, actions=act_array)
-            print(f"Saved demo to {args.output}")
+            np.savez(output, observations=obs_array, actions=act_array)
+            print(f"Saved demo to {output}")
             print(f"  Observations shape: {obs_array.shape}")
             print(f"  Actions shape: {act_array.shape}")
         else:
             print("No frames recorded. Nothing saved.")
-
-        # Cleanup
-        try:
-            conn.sendall(b'C')
-            conn.close()
-        except:
-            pass
-        server.close()
 
 
 if __name__ == "__main__":
